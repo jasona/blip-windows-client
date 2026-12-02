@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Blip.Core.Protocol;
+using Blip.Core.Logic;
 
 namespace Blip.Core.Cache;
 
@@ -18,6 +19,7 @@ public sealed record Snapshot
     public List<ChatInfo> Chats { get; init; } = [];
     public ReadStateSnapshot? ReadState { get; init; }
     public List<GroupInfo> Groups { get; init; } = [];
+    public Dictionary<ConversationFolder, IReadOnlyList<Conversation>>? Folders { get; init; }
     public Dictionary<string, List<Message>> Threads { get; init; } = new(StringComparer.Ordinal);
 }
 
@@ -30,7 +32,7 @@ public sealed record Snapshot
 /// the app simply loads from the Mac as before. Deleting the file is always safe.</remarks>
 public sealed class SnapshotStore(string path, Func<byte[], byte[]> protect, Func<byte[], byte[]> unprotect)
 {
-    public const int MaxThreads = 20;
+    public const int MaxThreads = 25;
 
     public static string DefaultPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Blip", "snapshot.bin");
@@ -39,7 +41,7 @@ public sealed class SnapshotStore(string path, Func<byte[], byte[]> protect, Fun
 
     /// <summary>Snapshots are only valid for the Mac and filters that produced them.</summary>
     public static string KeyFor(Config.BridgeConfig c) =>
-        $"{c.Host.ToLowerInvariant()}:{c.Port}|spam={c.HideSpam}|unknown={c.HideUnknown}";
+        $"{c.Host.ToLowerInvariant()}:{c.Port}|contacts-inbox|spam={c.HideSpam}|unknown={c.HideUnknown}";
 
     public Snapshot? Load(string key)
     {
@@ -63,7 +65,9 @@ public sealed class SnapshotStore(string path, Func<byte[], byte[]> protect, Fun
         var tmp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".part";
         try
         {
-            File.WriteAllBytes(tmp, bytes);
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var file = new FileStream(tmp, options)) file.Write(bytes);
             File.Move(tmp, path, overwrite: true);
         }
         catch

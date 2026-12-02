@@ -96,8 +96,17 @@ public sealed partial class SettingsViewModel : ObservableObject
             var session = await client.SessionAsync();
             var chats = await client.ChatsAsync(5);
             if (pinned is not null) HostKey = pinned;
-            TestResult = $"Connected. {chats.Count} recent conversations visible."
-                         + (session.Gui == false ? " Warning: nobody is logged in at the Mac, so sends will fail." : "");
+            var reads = $"Connected. {chats.Count} recent conversations visible.";
+            if (session.Gui == false)
+            {
+                TestResult = $"{reads} Log in at the Mac's screen to send messages.";
+                return;
+            }
+            TestResult = $"{reads} Checking access to Messages. If an Automation prompt appears on the Mac, click Allow.";
+            var access = await client.CheckMessagesAccessAsync();
+            TestResult = access.Ok
+                ? $"{reads} Messages answered the service check."
+                : $"{reads} Messages service check failed. {access.Error}";
         }
         catch (Exception e)
         {

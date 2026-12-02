@@ -10,34 +10,66 @@ namespace Blip.Windows.Services;
 public sealed class BlipSession : IAsyncDisposable
 {
     public BridgeConfig Config { get; }
-    public SshBridgeTransport Transport { get; }
+    public IBridgeTransport Transport { get; }
     public BlipClient Client { get; }
     public BridgeMonitor Monitor { get; }
-    public AttachmentCache Cache { get; } = new();
+    public AttachmentCache Cache { get; }
+    internal ImagePreviews Previews { get; }
+    internal ImagePreviews ViewerPhotos { get; }
     public AvatarCache Avatars { get; } = new();
-    /// <summary>The DPAPI-protected startup snapshot, or null when <c>local_cache=off</c>.</summary>
+    /// <summary>The account-protected startup snapshot, when enabled on a supported desktop.</summary>
     public SnapshotStore? Snapshots { get; }
 
     public BlipSession(BridgeConfig config, Func<string, bool> trustNewHostKey)
+        : this(config, CreateTransport(config, trustNewHostKey))
     {
-        Config = config;
-        Transport = new SshBridgeTransport(config, trustNewHostKey);
+        var path = SnapshotStore.DefaultPath;
+        if (!config.LocalCache)
+            new SnapshotStore(path, Dpapi.Protect, Dpapi.Unprotect).Delete();
+        else if (Dpapi.Available)
+            Snapshots = new SnapshotStore(path, Dpapi.Protect, Dpapi.Unprotect);
+        else if (OperatingSystem.IsLinux() && File.Exists("/usr/bin/secret-tool"))
+        {
+            var key = new LinuxSnapshotKey();
+            Snapshots = new SnapshotStore(path, key.Protect, key.Unprotect);
+        }
+    }
+
+    private static SshBridgeTransport CreateTransport(BridgeConfig config, Func<string, bool> trustNewHostKey)
+    {
+        var transport = new SshBridgeTransport(config, trustNewHostKey);
         // Persist the pinned host key the first time it is trusted.
-        Transport.HostKeyPinned += fp =>
+        transport.HostKeyPinned += fp =>
         {
             var latest = BridgeConfig.Load();
             (latest with { HostKey = fp }).Save();
         };
+        return transport;
+    }
+
+    internal BlipSession(BridgeConfig config, IBridgeTransport transport, SnapshotStore? snapshots = null, AttachmentCache? cache = null)
+    {
+        Config = config;
+        Transport = transport;
         Client = new BlipClient(Transport, config);
+        Cache = cache ?? new AttachmentCache();
+        Previews = new ImagePreviews(Client, Cache);
+        ViewerPhotos = new ImagePreviews(Client, Cache, ImagePreviews.ViewerDimension);
+        if (transport is SshBridgeTransport ssh)
+        {
+            ssh.HostKeyPinned += Previews.OnHostKeyPinned;
+            ssh.HostKeyPinned += ViewerPhotos.OnHostKeyPinned;
+        }
         Monitor = new BridgeMonitor(Transport);
-        var store = new SnapshotStore(SnapshotStore.DefaultPath, Dpapi.Protect, Dpapi.Unprotect);
-        if (config.LocalCache && Dpapi.Available) Snapshots = store;
-        else store.Delete();   // turning the option off removes what it stored
+        Snapshots = snapshots;
     }
 
     public async ValueTask DisposeAsync()
     {
+        await StopPhotosAsync();
         await Monitor.DisposeAsync();
         await Transport.DisposeAsync();
     }
+
+    internal Task StopPhotosAsync() => Task.WhenAll(Previews.StopAsync(), ViewerPhotos.StopAsync());
 }

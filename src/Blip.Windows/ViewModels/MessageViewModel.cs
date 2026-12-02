@@ -1,5 +1,4 @@
-using Blip.Core;
-using Blip.Core.Cache;
+using Blip.Windows.Services;
 using Blip.Core.Logic;
 using Blip.Core.Protocol;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -30,14 +29,14 @@ public sealed partial class MessageViewModel : ObservableObject
     /// <summary>The window's view model: the bubble's context menu runs its commands.</summary>
     public MainViewModel? Owner { get; init; }
 
-    public MessageViewModel(Message m, BlipClient client, AttachmentCache cache, bool isGroup, string? pendingKey = null)
+    public MessageViewModel(Message m, BlipSession session, bool isGroup, string? pendingKey = null)
     {
         Model = m;
         Key = pendingKey ?? (m.Guid is { Length: > 0 } g ? g : m.Id.ToString());
         IsGroup = isGroup;
         Attachments = (m.Attachments ?? [])
             .Where(a => a.Id is not null)
-            .Select(a => new AttachmentViewModel(a, client, cache))
+            .Select(a => new AttachmentViewModel(a, session))
             .ToList();
         if (m.Failed) Failure = $"Not delivered (error {m.Error})";
     }
@@ -49,11 +48,14 @@ public sealed partial class MessageViewModel : ObservableObject
     public bool IsTheirs => Kind == BubbleKind.Theirs;
     public bool IsBlue => Kind == BubbleKind.MineBlue;
     public bool IsGreenBubble => Kind == BubbleKind.MineGreen;
-    public bool TapbacksEnabled => Owner?.TapbacksEnabled == true;
-    public bool RepliesEnabled => Owner?.RepliesEnabled == true;
+    private bool CanReact => Owner is { IsReadOnlyFolder: false } && !string.IsNullOrEmpty(Model.Guid)
+        && !IsRetracted && !Pending && !HasFailure && Model.Scheduled != true;
+    public bool TapbacksEnabled => CanReact && Owner?.TapbacksEnabled == true;
+    public bool ShowTapbackSettings => CanReact && !TapbacksEnabled;
+    public bool RepliesEnabled => Owner?.RepliesEnabled == true && !string.IsNullOrEmpty(Model.Guid) && !IsRetracted;
 
     [RelayCommand] private void Copy() => Owner?.CopyTextCommand.Execute(this);
-    [RelayCommand] private void Reply() => Owner?.ReplyToCommand.Execute(this);
+    [RelayCommand] private Task Reply() => Owner?.ReplyToCommand.ExecuteAsync(this) ?? Task.CompletedTask;
     [RelayCommand] private Task React(string kind) => Owner?.ReactToAsync(this, kind) ?? Task.CompletedTask;
 
     /// <summary>Only web links: a message can carry any URI scheme.</summary>
@@ -105,6 +107,7 @@ public sealed partial class MessageViewModel : ObservableObject
         ? string.Join(" ", t.GroupBy(x => x.Emoji).Select(g => g.Count() > 1 ? $"{g.Key}{g.Count()}" : g.Key))
         : "";
     public bool HasTapbacks => Tapbacks.Length > 0;
+    public bool HasAttachmentTapbacks => HasTapbacks && HasAttachments && !HasBubble;
 
     public string ReplyQuote => Model.ReplyTo is { } r
         ? (r.FromMe ? "You: " : "") + (r.Text.Length > 0 ? r.Text.Replace("￼", "").Trim() : r.Attachment?.Name ?? "attachment")
@@ -123,7 +126,7 @@ public sealed partial class MessageViewModel : ObservableObject
 
     /// <summary>Same content as a fresh load? Then keep this instance (and its loaded images).</summary>
     public bool SameAs(Message m) =>
-        m.Text == Model.Text && m.Edited == Model.Edited && m.Retracted == Model.Retracted && m.Error == Model.Error
-        && m.ReadAt == Model.ReadAt && m.Delivered == Model.Delivered && m.ActivityTs == Model.ActivityTs
-        && (m.Tapbacks?.Count ?? 0) == (Model.Tapbacks?.Count ?? 0);
+        (Model with { Tapbacks = m.Tapbacks, Attachments = m.Attachments }) == m
+        && (Model.Tapbacks ?? []).SequenceEqual(m.Tapbacks ?? [])
+        && (Model.Attachments ?? []).SequenceEqual(m.Attachments ?? []);
 }

@@ -17,6 +17,7 @@
     <ProjectReference Include="..\..\src\Blip.Windows\Blip.Windows.csproj" />
     <ProjectReference Include="..\..\src\Blip.Core\Blip.Core.csproj" />
     <Using Include="Xunit" />
+    <Compile Include="../Blip.Core.Tests/FakeTransport.cs" Link="FakeTransport.cs" />
   </ItemGroup>
   <ItemGroup>
     <!-- 60×40 upright: red top-left, blue top-right, green bottom-left, stored per EXIF Orientation 1–8 (made with PIL, cross-checked against its exif_transpose). -->

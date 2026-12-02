@@ -295,7 +295,7 @@
   <Window.Resources>
     <!-- Avatar, drawn at 44 and scaled: photo when the Mac has one, else initials on a soft gradient. -->
     <DataTemplate x:Key="Avatar">
-      <Viewbox>
+      <Viewbox Loaded="OnAvatarLoaded" DataContextChanged="OnAvatarContextChanged">
         <Panel Width="44" Height="44">
           <Ellipse Fill="{Binding AvatarBrush}" />
           <TextBlock Text="{Binding Initials}" IsVisible="{Binding HasInitials}" Foreground="White" FontWeight="SemiBold" FontSize="17"
@@ -327,24 +327,22 @@
         <!-- doubles as the title bar: drag to move, double-click to maximise -->
         <Grid DockPanel.Dock="Top" Height="52" ColumnDefinitions="*,Auto" Background="Transparent" Margin="18,0,10,0"
               PointerPressed="OnDragArea" DoubleTapped="OnDragAreaDoubleTapped">
-          <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="10">
-            <TextBlock Text="Messages" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
-            <Border IsVisible="{Binding !IsOnline}" Background="{DynamicResource Chip}" CornerRadius="9" Padding="7,2,8,2"
-                    VerticalAlignment="Center" ToolTip.Tip="{Binding StatusText}">
-              <StackPanel Orientation="Horizontal" Spacing="5">
-                <Ellipse Width="7" Height="7" VerticalAlignment="Center"
-                         Fill="{Binding Status, Converter={x:Static local:StatusBrushConverter.Instance}}" />
-                <TextBlock Text="{Binding StatusShort}" Classes="secondary" FontSize="11" VerticalAlignment="Center" />
-              </StackPanel>
-            </Border>
-          </StackPanel>
+          <DockPanel VerticalAlignment="Center" Margin="0,0,4,0">
+            <Ellipse DockPanel.Dock="Right" Width="7" Height="7" Margin="3,0" VerticalAlignment="Center"
+                     IsVisible="{Binding !IsOnline}" ToolTip.Tip="{Binding StatusText}"
+                     Fill="{Binding Status, Converter={x:Static local:StatusBrushConverter.Instance}}" />
+            <ComboBox x:Name="FolderPicker" ItemsSource="{Binding FolderOptions}" SelectedItem="{Binding ActiveFolder}"
+                      AutomationProperties.Name="Message filters" ToolTip.Tip="Filter conversations"
+                      HorizontalAlignment="Left" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="15"
+                      Background="Transparent" BorderThickness="0" Padding="5,4" />
+          </DockPanel>
           <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="2">
             <Button Classes="icon" ToolTip.Tip="New message" Click="OnNewMessage"><PathIcon Data="{StaticResource IconCompose}" /></Button>
             <Button Classes="icon" ToolTip.Tip="More">
               <PathIcon Data="{StaticResource IconMore}" />
               <Button.Flyout>
                 <MenuFlyout Placement="BottomEdgeAlignedRight">
-                  <MenuItem Header="Mark All as Read" Command="{Binding MarkAllReadCommand}">
+                  <MenuItem Header="Mark All as Read" IsEnabled="{Binding !IsReadOnlyFolder}" Command="{Binding MarkAllReadCommand}">
                     <MenuItem.Icon><PathIcon Data="{StaticResource IconCheck}" Width="14" Height="14" /></MenuItem.Icon>
                   </MenuItem>
                   <MenuItem Header="Refresh" Command="{Binding RefreshCommand}">
@@ -379,6 +377,9 @@
                      KeyDown="OnNewRecipientKey" />
           </DockPanel>
         </Border>
+
+        <TextBlock DockPanel.Dock="Top" Text="{Binding FolderStatus}" Classes="secondary" FontSize="12"
+                   TextWrapping="Wrap" Margin="16,4,16,8" IsVisible="{Binding FolderStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
 
         <!-- Messages' pins: a grid of faces that gains columns as the sidebar widens -->
         <ItemsControl x:Name="PinnedGrid" DockPanel.Dock="Top" ItemsSource="{Binding PinnedConversations}" IsVisible="{Binding HasPinned}"
@@ -464,9 +465,12 @@
             </StackPanel>
           </Border>
 
+          <TextBlock DockPanel.Dock="Bottom" Text="Move this conversation out of Spam in Messages to reply." IsVisible="{Binding IsReadOnlyFolder}"
+                     Classes="secondary" FontSize="13" TextWrapping="Wrap" HorizontalAlignment="Center" Margin="20,12" />
+
           <!-- composer -->
           <StackPanel DockPanel.Dock="Bottom" Margin="14,6,18,16" Spacing="6"
-                      IsVisible="{Binding Selected, Converter={x:Static ObjectConverters.IsNotNull}}">
+                      IsVisible="{Binding ShowComposer}">
             <TextBlock Text="This group can't be sent to yet: the Mac hasn't listed its id." Classes="secondary" FontSize="12"
                        HorizontalAlignment="Center" IsVisible="{Binding !CanCompose}" />
             <Border Classes="chip" Margin="46,0,0,0" HorizontalAlignment="Left" IsVisible="{Binding HasReplyTarget}">
@@ -509,7 +513,11 @@
                           Command="{Binding SendCommand}" IsVisible="{Binding HasDraft}" VerticalAlignment="Bottom" Margin="6,0,0,3">
                     <PathIcon Data="{StaticResource IconSendUp}" Width="14" Height="14" />
                   </Button>
-                  <TextBox x:Name="Composer" Classes="bare" Text="{Binding ComposerText}" Watermark="{Binding ComposerHint}"
+                  <Button x:Name="EmojiButton" DockPanel.Dock="Right" Classes="icon" Margin="2,0,2,2" VerticalAlignment="Bottom"
+                          Click="OnInsertEmoji" ToolTip.Tip="Insert emoji (Ctrl+Shift+E)" AutomationProperties.Name="Insert emoji">
+                    <PathIcon Data="{StaticResource IconEmoji}" Width="21" Height="21" />
+                  </Button>
+                  <TextBox x:Name="Composer" ClearSelectionOnLostFocus="False" Classes="bare" Text="{Binding ComposerText}" Watermark="{Binding ComposerHint}"
                            AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="160" Padding="0,8" FontSize="14"
                            ScrollViewer.VerticalScrollBarVisibility="Auto" />
                 </DockPanel>
@@ -530,7 +538,10 @@
             <!-- No Padding on this ScrollViewer: Avalonia leaves it out of the extent, which hid the
                  newest bubble's last 16 px (its receipt line) under the composer. Margin the items instead. -->
             <ScrollViewer x:Name="ThreadScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-              <ItemsControl ItemsSource="{Binding Messages}" Margin="0,6,0,12">
+              <StackPanel>
+                <Button Content="Load earlier messages" HorizontalAlignment="Center" Margin="0,8"
+                        IsVisible="{Binding HasEarlier}" IsEnabled="{Binding !IsLoadingThread}" Click="OnLoadEarlier" />
+              <ItemsControl x:Name="ThreadList" ItemsSource="{Binding Messages}" Margin="0,6,0,12">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
                     <StackPanel Classes="msg" Classes.start="{Binding GroupStart}">
@@ -546,12 +557,29 @@
                                           ToolTip.Tip="{Binding Sender}" />
                         </Panel>
                         <StackPanel Grid.Column="1" Classes="column" Classes.mine="{Binding IsMine}" MaxWidth="540" Spacing="2">
+                          <StackPanel.ContextMenu>
+                            <ContextMenu>
+                              <MenuItem Header="Copy" Command="{Binding CopyCommand}" />
+                              <MenuItem Header="Reply" Command="{Binding ReplyCommand}" IsVisible="{Binding RepliesEnabled}" />
+                              <MenuItem Header="React with emoji" IsVisible="{Binding TapbacksEnabled}">
+                                <MenuItem Header="❤️ Love" Command="{Binding ReactCommand}" CommandParameter="love" />
+                                <MenuItem Header="👍 Like" Command="{Binding ReactCommand}" CommandParameter="like" />
+                                <MenuItem Header="👎 Dislike" Command="{Binding ReactCommand}" CommandParameter="dislike" />
+                                <MenuItem Header="😂 Ha ha" Command="{Binding ReactCommand}" CommandParameter="laugh" />
+                                <MenuItem Header="‼️ Emphasize" Command="{Binding ReactCommand}" CommandParameter="emphasize" />
+                                <MenuItem Header="❓ Question" Command="{Binding ReactCommand}" CommandParameter="question" />
+                                <Separator />
+                                <MenuItem Header="Choose emoji…" Click="OnReactWithEmoji" />
+                              </MenuItem>
+                              <MenuItem Header="Enable Tapbacks in Settings…" IsVisible="{Binding ShowTapbackSettings}" Click="OnSettings" />
+                            </ContextMenu>
+                          </StackPanel.ContextMenu>
                           <ItemsControl ItemsSource="{Binding Attachments}" IsVisible="{Binding HasAttachments}">
                             <ItemsControl.ItemTemplate>
                               <DataTemplate>
                                 <StackPanel Margin="0,1" Spacing="2">
                                   <Button Classes="plain" Command="{Binding $parent[Window].DataContext.ViewImageCommand}" CommandParameter="{Binding}"
-                                          IsVisible="{Binding IsImage}" ToolTip.Tip="{Binding Name}">
+                                          IsVisible="{Binding IsImage}" ToolTip.Tip="{Binding Name}" EffectiveViewportChanged="OnPreviewViewport" Unloaded="OnPreviewUnloaded">
                                     <Panel>
                                       <Border Width="220" Height="150" CornerRadius="16" Background="{DynamicResource Chip}"
                                               IsVisible="{Binding Image, Converter={x:Static ObjectConverters.IsNull}}">
@@ -589,20 +617,6 @@
                                   Data="{StaticResource BubbleTail}" IsVisible="{Binding ShowTail}" />
                             <Border Classes="bubble" Classes.tail="{Binding ShowTail}" Classes.mine="{Binding IsMine}"
                                     Classes.blue="{Binding IsBlue}" Classes.green="{Binding IsGreenBubble}">
-                              <Border.ContextMenu>
-                                <ContextMenu>
-                                  <MenuItem Header="Copy" Command="{Binding CopyCommand}" />
-                                  <MenuItem Header="Reply" Command="{Binding ReplyCommand}" IsVisible="{Binding RepliesEnabled}" />
-                                  <MenuItem Header="Tapback" IsVisible="{Binding TapbacksEnabled}">
-                                    <MenuItem Header="❤️ Love" Command="{Binding ReactCommand}" CommandParameter="love" />
-                                    <MenuItem Header="👍 Like" Command="{Binding ReactCommand}" CommandParameter="like" />
-                                    <MenuItem Header="👎 Dislike" Command="{Binding ReactCommand}" CommandParameter="dislike" />
-                                    <MenuItem Header="😂 Ha ha" Command="{Binding ReactCommand}" CommandParameter="laugh" />
-                                    <MenuItem Header="‼️ Emphasize" Command="{Binding ReactCommand}" CommandParameter="emphasize" />
-                                    <MenuItem Header="❓ Question" Command="{Binding ReactCommand}" CommandParameter="question" />
-                                  </MenuItem>
-                                </ContextMenu>
-                              </Border.ContextMenu>
                               <StackPanel>
                                 <Border BorderThickness="2,0,0,0" BorderBrush="#99FFFFFF" Padding="8,1" Margin="0,3,0,6" Opacity="0.8"
                                         IsVisible="{Binding HasReply}">
@@ -622,6 +636,9 @@
                             </Border>
                           </Panel>
 
+                          <Border Classes="tapback" Classes.mine="{Binding IsMine}" Margin="0" IsVisible="{Binding HasAttachmentTapbacks}">
+                            <TextBlock local:EmojiText.Text="{Binding Tapbacks}" FontSize="14" />
+                          </Border>
                           <TextBlock Classes="caption" Text="{Binding Extra}" IsVisible="{Binding HasExtra}" />
                           <TextBlock Classes="caption" Text="{Binding Receipt}" IsVisible="{Binding HasReceipt}" FontWeight="Medium" />
                           <StackPanel Orientation="Horizontal" Spacing="5" Margin="6,3,6,0" IsVisible="{Binding HasFailure}">
@@ -634,6 +651,7 @@
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
+              </StackPanel>
             </ScrollViewer>
             <ProgressBar IsIndeterminate="True" VerticalAlignment="Top" Height="2" MinHeight="2" IsVisible="{Binding IsLoadingThread}"
                          Foreground="{DynamicResource BlipBlue}" Background="Transparent" />

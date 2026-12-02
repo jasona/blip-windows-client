@@ -3,9 +3,8 @@ using System.Text.Json;
 namespace Blip.Windows.Services;
 
 /// <summary>
-/// Local "seen through" marks: opening a conversation clears its dot here without
-/// touching the Mac (imsg-read --chat brings Messages to the front there, so pushing
-/// reads is opt-in via push_read). A newer inbound message brings the dot back.
+/// Local "seen through" marks clear unread dots independently of syncing reads to the Mac.
+/// A newer inbound message brings the dot back.
 /// Stores chat ids and timestamps only, never message text.
 /// </summary>
 public sealed class ReadMarks

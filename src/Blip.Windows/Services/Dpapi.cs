@@ -8,7 +8,7 @@ namespace Blip.Windows.Services;
 /// Windows DPAPI, CurrentUser scope: only this Windows account on this PC can decrypt.
 /// The key is derived from the account's logon secret, so a copied file (backup, Dropbox,
 /// another account) is unreadable. The entropy just keeps Blip's blobs from being
-/// interchangeable with another app's. Off Windows there is no protector, so no snapshot.
+/// interchangeable with another app's.
 /// </summary>
 internal static class Dpapi
 {

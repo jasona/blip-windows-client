@@ -91,6 +91,21 @@ public class ConversationListTests
     }
 
     [Fact]
+    public void Known_contacts_use_address_book_matches_for_DMs_and_group_members()
+    {
+        var mixed = new GroupInfo { Chat = "chat1", Participants = ["+1234", "+5678"],
+            ParticipantNames = new Dictionary<string, string> { ["+1234"] = "Pat", ["+5678"] = "+5678" } };
+        var unsaved = mixed with { Chat = "chat2", ParticipantNames = new Dictionary<string, string> { ["+1234"] = "+1234" } };
+        var list = ConversationList.Build([
+            new ChatInfo { Id = "chat1" }, new ChatInfo { Id = "chat2", Name = "Book Club", PinName = "Book Club" },
+            new ChatInfo { Id = "+1234", LastFromMe = true, LastName = "Pat" },
+            new ChatInfo { Id = "pat@example.org", PinName = "Pat" },
+            new ChatInfo { Id = "+9999", Pinned = true, Name = "Business" },
+        ], null, [mixed, unsaved]);
+        Assert.Equal(new[] { "+1234", "chat1", "pat@example.org" }, list.Where(c => c.IsKnownContact).Select(c => c.Id).Order());
+    }
+
+    [Fact]
     public void Unknown_group_is_not_sendable()
     {
         var c = Assert.Single(ConversationList.Build([C("chat9", "2026-01-01T00:00:00Z")], null, null));

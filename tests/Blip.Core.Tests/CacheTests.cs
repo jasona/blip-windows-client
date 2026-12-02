@@ -138,7 +138,7 @@ public sealed class CacheTests : IDisposable
         store.Save(Sample(SnapshotStore.KeyFor(a)));
         Assert.Null(store.Load(SnapshotStore.KeyFor(a with { Host = "you@mac-b" })));
         Assert.Null(store.Load(SnapshotStore.KeyFor(a with { HideSpam = true })));
-        Assert.NotNull(store.Load(SnapshotStore.KeyFor(a with { Tapbacks = true })));
+        Assert.NotNull(store.Load(SnapshotStore.KeyFor(a with { Tapbacks = false })));
     }
 
     [Fact]

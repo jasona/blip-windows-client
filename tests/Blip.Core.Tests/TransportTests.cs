@@ -17,6 +17,21 @@ public class PosixQuoteTests
 
 public class ConfigTests
 {
+    [Theory]
+    [InlineData("", true, true, true)]
+    [InlineData("tapbacks=off", false, true, true)]
+    [InlineData("push_read=off", true, false, true)]
+    [InlineData("replies=off", true, true, false)]
+    [InlineData("tapbacks=off\npush_read=off\nreplies=off", false, false, false)]
+    public void Reactions_read_sync_and_replies_default_on_and_preserve_saved_choices(string settings, bool tapbacks, bool pushRead, bool replies)
+    {
+        var config = BridgeConfig.Parse(settings);
+        Assert.Equal(tapbacks, config.Tapbacks);
+        Assert.Equal(pushRead, config.PushRead);
+        Assert.Equal(replies, config.Replies);
+        Assert.Equal(config, BridgeConfig.Parse(config.Serialize()));
+    }
+
     [Fact]
     public void Parses_like_the_shim_and_ignores_unknown_keys()
     {

@@ -17,9 +17,25 @@ public sealed partial class MainViewModel : ObservableObject
 {
     private const int ThreadLimit = 80;
     private const int AvatarWorkers = 2;      // photos queue behind thread loads and image previews
-    private const int PrefetchThreads = 8;    // newest conversations warmed after the first live load
+    private const int RecentThreadCount = 5;
+    private const int PreviewsPerThread = 4;
+    private const int ViewerPhotosPerThread = 2;
+    private const int DisplayPage = 32;
+    private long _generation;
+    private int _displayCount = DisplayPage;
+    private int _readLimit = ThreadLimit;
+    private CancellationTokenSource? _threadRequest;
+    private readonly CancellationTokenSource _readLifetime = new();
+    private Task _readSync = Task.CompletedTask;
+    private (string Chat, long Id, string Through)? _lastReadAttempt;
+    private CancellationTokenSource? _viewerPreload;
+    private AttachmentMeta[] _viewerCandidates = [];
+    private (long Generation, int Limit) _requested;
+    private volatile bool _stopped;
+    private readonly object _snapshotWrite = new();
     private readonly BlipSession _session;
     private readonly ReadMarks _marks = new();
+    private readonly Dictionary<string, (string Text, string[] Files, MessageViewModel? Reply)> _drafts = new();
     private readonly Dictionary<string, DateTimeOffset> _notified = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
     private readonly Dictionary<string, Bitmap?> _avatars = new(StringComparer.Ordinal);
@@ -29,17 +45,22 @@ public sealed partial class MainViewModel : ObservableObject
 
     // Last data the Mac returned, kept so a conversation opens instantly and so it can be snapshotted.
     private readonly object _dataLock = new();
-    private readonly Dictionary<string, IReadOnlyList<Message>> _threadCache = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _liveThreads = new(StringComparer.Ordinal);
+    // Most recently used first. Only the active thread may hold more than ThreadLimit rows.
+    private sealed record CachedThread(string Chat, IReadOnlyList<Message> Rows, long Generation,
+        DateTimeOffset LastActivity = default, int MessageCount = 0);
+    private sealed record Preload(string Chat, long Generation, Task<IReadOnlyList<Message>> Read);
+    private Preload? _preload;
+    private readonly SemaphoreSlim _preloadGate = new(1, 1);
+    private readonly List<CachedThread> _threadCache = [];
     private SidebarData? _sidebar;
-    private IReadOnlyList<Conversation> _lastConversations = [];
     private int _saveQueued;
-    private bool _prefetched;
+    private bool _updatingSidebar;
     private readonly Channel<ConversationViewModel> _avatarQueue = Channel.CreateUnbounded<ConversationViewModel>();
 
     public ObservableCollection<ConversationViewModel> Conversations { get; } = [];
     /// <summary>What the sidebar shows: <see cref="Conversations"/> through the search filter.</summary>
-    public ObservableCollection<ConversationViewModel> VisibleConversations { get; } = [];
+    public ObservableCollection<ConversationViewModel> VisibleConversations => _visibleRows;
+    private readonly SidebarRows _visibleRows = [];
     /// <summary>Messages' pins, in pin order: the grid above the list. Empty while searching (the list shows every match).</summary>
     public ObservableCollection<ConversationViewModel> PinnedConversations { get; } = [];
     public bool HasPinned => PinnedConversations.Count > 0;
@@ -55,21 +76,24 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _sendService = "iMessage";
     [ObservableProperty] private MessageViewModel? _replyTarget;
     [ObservableProperty] private bool _isLoadingThread;
+    [ObservableProperty] private bool _hasEarlier;
     [ObservableProperty] private string _newRecipient = "";
 
     /// <summary>The window tells us whether a toast is needed (not focused, or another conversation open).</summary>
     public Func<bool> IsWindowActive { get; set; } = () => true;
+    internal Func<bool> IsThreadEndVisible { get; set; } = () => true;
     /// <summary>Set by the window: the clipboard belongs to the top-level.</summary>
     public Func<string, Task>? SetClipboard { get; set; }
     /// <summary>Raised after the open thread changed, so the view can keep the scroll at the bottom.</summary>
     public event Action? ThreadUpdated;
+    internal event Action<string>? ReactionAdded;
 
-    public bool TapbacksEnabled => _session.Config.Tapbacks;
-    public bool RepliesEnabled => _session.Config.Replies;
+    public bool TapbacksEnabled => !IsReadOnlyFolder && _session.Config.Tapbacks;
+    public bool RepliesEnabled => !IsReadOnlyFolder && _session.Config.Replies;
     public int UnreadTotal => Conversations.Count(c => c.IsUnread);
     public bool HasBanner => Banner.Length > 0;
     public bool HasReplyTarget => ReplyTarget is not null;
-    public bool CanCompose => Selected?.Model.CanSend == true;
+    public bool CanCompose => !IsReadOnlyFolder && Selected?.Model.CanSend == true;
     public bool IsOnline => Status == BridgeStatus.Online;
     /// <summary>Something to send: the send button only shows then, as in Messages.</summary>
     public bool HasDraft => ComposerText.Trim().Length > 0 || PendingFiles.Count > 0;
@@ -106,7 +130,7 @@ public sealed partial class MainViewModel : ObservableObject
     public MainViewModel(BlipSession session)
     {
         _session = session;
-        Conversations.CollectionChanged += (_, _) => RefreshVisible();
+        Conversations.CollectionChanged += (_, _) => { if (!_updatingSidebar) RefreshVisible(); };
         PendingFiles.CollectionChanged += (_, _) => { OnPropertyChanged(nameof(HasDraft)); OnPropertyChanged(nameof(HasPendingFiles)); };
         session.Monitor.Changed += () => _ = ReloadAsync();
         session.Monitor.StatusChanged += (s, d) => Ui.InvokeAsync(() => OnStatus(s, d));
@@ -114,25 +138,46 @@ public sealed partial class MainViewModel : ObservableObject
 
     public void Start()
     {
-        LoadSnapshot();
+        _ = LoadSnapshotAsync();
         for (var i = 0; i < AvatarWorkers; i++) _ = Task.Run(AvatarWorkerAsync);
         _session.Monitor.Start();
-        _ = ReloadAsync();
+        _ = LoadWithoutWatchAsync();
+    }
+
+    private async Task LoadWithoutWatchAsync()
+    {
+        // A connected watch requests the initial sidebar on "ready". Fall back to a
+        // direct read if watch is unavailable or still connecting.
+        await Task.Delay(TimeSpan.FromMilliseconds(600));
+        if (Interlocked.Read(ref _generation) == 0) await ReloadAsync();
     }
 
     // ------------------------------------------------------------ snapshot (local_cache)
 
     /// <summary>Paint last session's sidebar before the Mac answers. Live data replaces it moments later.</summary>
-    private void LoadSnapshot()
+    private async Task LoadSnapshotAsync()
     {
         if (_session.Snapshots is not { } store) return;
-        var snap = store.Load(SnapshotStore.KeyFor(_session.Config));
-        if (snap is null) return;
+        var snap = await Task.Run(() => store.Load(SnapshotStore.KeyFor(_session.Config)));
+        if (snap is null || _stopped) return;
+        lock (_dataLock)
+            if (snap.Folders is { } folders)
+                foreach (var (folder, rows) in folders)
+                    _folderModels.TryAdd(folder, (-1, rows));
+        if (ActiveFolder.Folder != ConversationFolder.Messages && !_folders.ContainsKey(ActiveFolder.Folder)
+            && _folderModels.ContainsKey(ActiveFolder.Folder))
+        {
+            ShowCachedFolder();
+            RefreshVisible();
+        }
+        if (!_firstLoad) return;
         var data = new SidebarData(snap.Chats, snap.ReadState ?? new ReadStateSnapshot(), snap.Groups);
         lock (_dataLock)
         {
+            if (_sidebar is not null) return;
             _sidebar = data;
-            foreach (var (chat, msgs) in snap.Threads) _threadCache[chat] = msgs;
+            foreach (var (chat, msgs) in snap.Threads.Take(SnapshotStore.MaxThreads))
+                _threadCache.Add(new CachedThread(chat, msgs.TakeLast(ThreadLimit).ToArray(), -1));
         }
         ApplyConversations(data.Build(), live: false);
         StatusText = "Showing your last session while connecting to your Mac…";
@@ -145,7 +190,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             await Task.Delay(TimeSpan.FromSeconds(3));
             Interlocked.Exchange(ref _saveQueued, 0);
-            SaveSnapshot();
+            lock (_snapshotWrite) if (!_stopped) SaveSnapshot();
         });
     }
 
@@ -157,12 +202,11 @@ public sealed partial class MainViewModel : ObservableObject
         lock (_dataLock)
         {
             if (_sidebar is null) return;
-            var threads = new Dictionary<string, List<Message>>(StringComparer.Ordinal);
-            foreach (var c in _lastConversations)
-            {
-                if (threads.Count >= SnapshotStore.MaxThreads) break;
-                if (_threadCache.TryGetValue(c.Id, out var msgs)) threads[c.Id] = msgs.ToList();
-            }
+            var cacheableIds = _sidebar.Chats.Select(chat => chat.Id).ToHashSet(StringComparer.Ordinal);
+            foreach (var (folder, list) in _folderModels)
+                if (folder != ConversationFolder.Spam) cacheableIds.UnionWith(list.Rows.Select(chat => chat.Id));
+            if (_folderModels.TryGetValue(ConversationFolder.Spam, out var spam))
+                cacheableIds.ExceptWith(spam.Rows.Select(chat => chat.Id));
             snap = new Snapshot
             {
                 Key = SnapshotStore.KeyFor(_session.Config),
@@ -170,50 +214,112 @@ public sealed partial class MainViewModel : ObservableObject
                 Chats = _sidebar.Chats.ToList(),
                 ReadState = _sidebar.ReadState,
                 Groups = _sidebar.Groups.ToList(),
-                Threads = threads,
+                Folders = _folderModels.ToDictionary(entry => entry.Key, entry => entry.Value.Rows),
+                Threads = _threadCache.Where(t => cacheableIds.Contains(t.Chat)).ToDictionary(t => t.Chat, t => t.Rows.ToList(), StringComparer.Ordinal),
             };
         }
         try { store.Save(snap); } catch { /* a snapshot is a convenience; the Mac is the source */ }
     }
 
-    /// <summary>After the first live sidebar, fetch the newest few threads one at a time so opening them is instant.</summary>
-    private async Task PrefetchThreadsAsync(IReadOnlyList<Conversation> convs)
+    public async Task StopAsync()
     {
-        foreach (var c in convs.Where(c => ChatIds.IsValid(c.Id) && c.LastTime != DateTimeOffset.MinValue).Take(PrefetchThreads))
-        {
-            lock (_dataLock) if (_liveThreads.Contains(c.Id)) continue;
-            try
-            {
-                var msgs = await _session.Client.ThreadAsync(c.Id, ThreadLimit);
-                RememberThread(c.Id, msgs);
-            }
-            catch (BridgeOfflineException) { return; }
-            catch (Exception e) when (e is BridgeException or ArgumentException) { }
-        }
+        _stopped = true;
+        _readLifetime.Cancel();
+        SetViewerPreload([]);
+        _threadRequest?.Cancel();
+        _indexLifetime?.Cancel();
+        _indexLifetime?.Dispose();
+        _indexLifetime = null;
+        _avatarQueue.Writer.TryComplete();
+        await Task.WhenAll(_readSync, _session.StopPhotosAsync(), Task.Run(() => { lock (_snapshotWrite) SaveSnapshot(); }));
     }
 
-    private void RememberThread(string chat, IReadOnlyList<Message> msgs)
+    private void RememberThread(Conversation chat, IReadOnlyList<Message> rows, long generation)
     {
         lock (_dataLock)
         {
-            _threadCache[chat] = msgs;
-            _liveThreads.Add(chat);
+            _threadCache.RemoveAll(t => t.Chat == chat.Id);
+            _threadCache.Insert(0, new CachedThread(chat.Id, rows.TakeLast(ThreadLimit).ToArray(), generation, chat.LastTime, chat.MessageCount));
+            if (_threadCache.Count > SnapshotStore.MaxThreads) _threadCache.RemoveAt(_threadCache.Count - 1);
         }
         ScheduleSave();
     }
 
-    // ------------------------------------------------------------ avatars
-
-    /// <summary>Faces from disk first (no Mac round trip), then fetch only what is missing or over a day old.</summary>
-    private void QueueAvatars(IReadOnlyList<ConversationViewModel> fresh) => _ = Task.Run(() =>
+    private CachedThread? TouchCachedThread(string id)
     {
-        foreach (var vm in fresh)
+        lock (_dataLock)
         {
-            var cached = _session.Avatars.TryGet(vm.Id);
-            if (cached?.Bytes is { } b) ShowAvatar(vm, b);
-            if (cached is not { Fresh: true }) _avatarQueue.Writer.TryWrite(vm);
+            var index = _threadCache.FindIndex(t => t.Chat == id);
+            if (index < 0) return null;
+            var cached = _threadCache[index];
+            _threadCache.RemoveAt(index);
+            _threadCache.Insert(0, cached);
+            return cached;
         }
-    });
+    }
+
+    // Visit the newest row from each list first, including pins in activity order.
+    private async Task WarmRecentThreadsAsync(IEnumerable<IReadOnlyList<Conversation>> folders, long generation, CancellationToken ct)
+    {
+        var recent = folders.SelectMany(rows => rows.Where(c => c.LastTime != DateTimeOffset.MinValue && ChatIds.IsValid(c.Id))
+                .OrderByDescending(c => c.LastTime).Take(RecentThreadCount).Select((chat, rank) => (chat, rank)))
+            .OrderBy(entry => entry.rank).Select(entry => entry.chat).DistinctBy(chat => chat.Id).ToArray();
+        if (recent.Length == 0) return;
+        var photos = new List<AttachmentMeta>();
+        try { await _preloadGate.WaitAsync(ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+        try
+        {
+            foreach (var chat in recent)
+            {
+                if (ct.IsCancellationRequested || generation != Interlocked.Read(ref _generation)) return;
+                var cached = TouchCachedThread(chat.Id);
+                if (Selected?.Id == chat.Id || (cached?.LastActivity == chat.LastTime && cached.MessageCount == chat.MessageCount))
+                {
+                    if (cached is not null) photos.AddRange(RecentPhotos(cached.Rows));
+                    continue;
+                }
+
+                var preload = new Preload(chat.Id, generation, _session.Client.ThreadAsync(chat.Id, ThreadLimit, ct));
+                _preload = preload;
+                try
+                {
+                    var rows = await preload.Read;
+                    if (ct.IsCancellationRequested || generation != Interlocked.Read(ref _generation)) return;
+                    RememberThread(chat, rows, generation);
+                    photos.AddRange(RecentPhotos(rows));
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (BridgeOfflineException) { return; }
+                catch (Exception e) when (e is BridgeException or System.Text.Json.JsonException or IOException)
+                {
+                    // The next open can retry this conversation. Other recent threads can still load.
+                }
+                finally
+                {
+                    if (ReferenceEquals(_preload, preload)) _preload = null;
+                }
+            }
+        }
+        finally { _preloadGate.Release(); }
+        if (photos.Count > 0) await _session.Previews.WarmAsync(photos, ct);
+    }
+
+    private static IEnumerable<AttachmentMeta> RecentPhotos(IReadOnlyList<Message> rows) =>
+        rows.TakeLast(DisplayPage).Reverse().SelectMany(m => m.Attachments ?? [])
+            .Where(ImagePreviews.Supports).DistinctBy(a => a.Id).Take(PreviewsPerThread);
+
+    // Called for realized list rows, pins and the selected conversation header.
+    public void RequestAvatar(ConversationViewModel row)
+    {
+        if (_stopped) return;
+        if (_avatars.TryGetValue(row.Id, out var photo)) row.Avatar = photo;
+        else
+        {
+            _avatars[row.Id] = null;
+            _avatarQueue.Writer.TryWrite(row);
+        }
+    }
 
     private async Task AvatarWorkerAsync()
     {
@@ -221,11 +327,15 @@ public sealed partial class MainViewModel : ObservableObject
         {
             try
             {
-                var r = await _session.Client.AvatarLookupAsync(vm.Id);
-                if (!r.Known) continue;
+                if (_stopped) return;
                 var before = _session.Avatars.TryGet(vm.Id);
+                if (before?.Bytes is { } cached) ShowAvatar(vm, cached);
+                if (before is { Fresh: true }) continue;
+                var r = await _session.Client.AvatarLookupAsync(vm.Id);
+                if (!r.Known) { await Ui.InvokeAsync(() => _avatars.Remove(vm.Id)); continue; }
                 _session.Avatars.Store(vm.Id, r.Bytes);
                 if (r.Bytes is { } b && (before?.Bytes is not { } old || !old.AsSpan().SequenceEqual(b))) ShowAvatar(vm, b);
+                if (r.Bytes is null && before?.Bytes is not null) SetAvatar(vm, null);
             }
             catch (BridgeOfflineException)
             {
@@ -241,12 +351,19 @@ public sealed partial class MainViewModel : ObservableObject
         Bitmap bmp;
         try { bmp = ImageDecode.ToWidth(bytes, 96); }
         catch { return; }   // a photo we cannot decode: initials stay
+        SetAvatar(vm, bmp);
+    }
+
+    private void SetAvatar(ConversationViewModel vm, Bitmap? bmp) =>
         Ui.Post(() =>
         {
             _avatars[vm.Id] = bmp;
             vm.Avatar = bmp;
+            var inboxRow = Conversations.FirstOrDefault(row => row.Id == vm.Id);
+            if (inboxRow is not null) inboxRow.Avatar = bmp;
+            var folderRow = _folderRows.FirstOrDefault(row => row.Id == vm.Id);
+            if (folderRow is not null) folderRow.Avatar = bmp;
         });
-    }
 
     partial void OnFilterChanged(string value) => RefreshVisible();
 
@@ -254,12 +371,29 @@ public sealed partial class MainViewModel : ObservableObject
         || c.Title.Contains(Filter, StringComparison.CurrentCultureIgnoreCase)
         || c.Id.Contains(Filter, StringComparison.OrdinalIgnoreCase);
 
-    private void RefreshVisible()
+    private void RefreshVisible(bool switchingFolder = false)
     {
         var searching = Filter.Length > 0;
-        Sync(PinnedConversations, searching ? [] : Conversations.Where(c => c.Pinned).ToList());
-        Sync(VisibleConversations, Conversations.Where(c => searching ? Matches(c) : !c.Pinned).ToList());
+        IEnumerable<ConversationViewModel> rows = ActiveFolder.Folder == ConversationFolder.Messages ? Conversations.Where(c => c.Model.IsKnownContact) : _folderRows;
+        Sync(PinnedConversations, searching ? [] : rows.Where(c => c.Pinned).ToList());
+        var visible = rows.Where(c => searching ? Matches(c) : !c.Pinned).ToList();
+        if (switchingFolder || _visibleRows.Count == 0) _visibleRows.ReplaceAll(visible);
+        else Sync(_visibleRows, visible);
         OnPropertyChanged(nameof(HasPinned));
+    }
+
+    private sealed class SidebarRows : ObservableCollection<ConversationViewModel>
+    {
+        public void ReplaceAll(List<ConversationViewModel> rows)
+        {
+            if (Count == 0 && rows.Count == 0) return;
+            CheckReentrancy();
+            Items.Clear();
+            foreach (var row in rows) Items.Add(row);
+            OnPropertyChanged(new(nameof(Count)));
+            OnPropertyChanged(new("Item[]"));
+            OnCollectionChanged(new(System.Collections.Specialized.NotifyCollectionChangedAction.Reset));
+        }
     }
 
     /// <summary>A tap on a pinned tile, or a row in the list.</summary>
@@ -273,6 +407,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnStatus(BridgeStatus s, string detail)
     {
+        if (s == BridgeStatus.Online && Status != s && _readSync.IsCompleted) _lastReadAttempt = null;
         Status = s;
         StatusText = s switch
         {
@@ -281,6 +416,8 @@ public sealed partial class MainViewModel : ObservableObject
             BridgeStatus.Offline => "Mac unreachable" + (detail.Length > 0 ? $": {detail}" : ""),
             _ => detail,
         };
+        if (_folderIndex is null && ActiveFolder.Folder != ConversationFolder.Messages && !_folders.ContainsKey(ActiveFolder.Folder))
+            FolderStatus = s is BridgeStatus.Offline or BridgeStatus.NeedsAttention ? StatusText : "Loading…";
     }
 
     // ------------------------------------------------------------ loading
@@ -288,6 +425,8 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Reload the list and the open thread. A burst of pushes collapses into at most one extra pass.</summary>
     public async Task ReloadAsync()
     {
+        if (_stopped) return;
+        Interlocked.Increment(ref _generation);
         Interlocked.Exchange(ref _reloadQueued, 1);
         if (!await _reloadGate.WaitAsync(0)) return;   // the running pass will see the flag
         try
@@ -307,13 +446,33 @@ public sealed partial class MainViewModel : ObservableObject
     {
         try
         {
-            var data = await _session.Client.SidebarAsync();
+            var generation = Interlocked.Read(ref _generation);
+            var data = await _session.Client.SidebarAsync(inbox: true, showBeforeContactLookup: raw =>
+                Ui.InvokeAsync(() =>
+                {
+                    lock (_dataLock)
+                    {
+                        if (_sidebar is not null || _stopped) return;
+                        _sidebar = raw;
+                    }
+                    ApplyConversations(raw.Build(), live: false);
+                }));
+            if (_stopped) return;
             var convs = data.Build();
             lock (_dataLock) _sidebar = data;
             await Ui.InvokeAsync(() => ApplyConversations(convs, live: true));
             ScheduleSave();
-            if (Selected is { } sel) await LoadThreadAsync(sel, quiet: true);
-            if (!_prefetched) { _prefetched = true; _ = PrefetchThreadsAsync(convs); }
+            await Ui.InvokeAsync(() => { if (!_stopped) UpdateFolderIndex(data); });
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(async () =>
+            {
+                if (Selected is { } sel && !_stopped) await LoadThreadAsync(sel, quiet: true);
+            });
+            await Ui.InvokeAsync(() =>
+            {
+                if (_stopped || _indexLifetime is null) return;
+                _ = WarmRecentThreadsAsync([convs.Where(c => c.IsKnownContact).ToList()], generation, _indexLifetime.Token);
+                _ = WarmMissingFoldersAsync();
+            });
             await CheckSessionAsync();
         }
         catch (BridgeOfflineException) { /* the monitor reports status */ }
@@ -325,6 +484,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private async Task CheckSessionAsync()
     {
+        if (_stopped) return;
         try
         {
             var s = await _session.Client.SessionAsync();
@@ -336,8 +496,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void ApplyConversations(IReadOnlyList<Conversation> convs, bool live)
     {
-        lock (_dataLock) _lastConversations = convs;
-        var needFaces = new List<ConversationViewModel>();
+        if (_stopped) return;
+        var selectedWasKnown = Selected?.Model.IsKnownContact == true;
         var byId = Conversations.ToDictionary(c => c.Id, StringComparer.Ordinal);
         var next = new List<ConversationViewModel>(convs.Count);
         foreach (var c in convs)
@@ -346,15 +506,20 @@ public sealed partial class MainViewModel : ObservableObject
             else vm = new ConversationViewModel(c);
             vm.LocallySeen = _marks.IsSeen(c.Id, c.LastTime);
             next.Add(vm);
-            if (_avatars.TryGetValue(c.Id, out var face)) { if (face is not null) vm.Avatar = face; }
-            else { _avatars[c.Id] = null; needFaces.Add(vm); }
+            vm.Avatar = _avatars.GetValueOrDefault(c.Id);
         }
         // Keep a conversation started from "New message" until the Mac lists it.
-        if (Selected is { } sel && !convs.Any(c => c.Id == sel.Id)) next.Insert(0, sel);
-        Sync(Conversations, next);
+        if (ActiveFolder.Folder == ConversationFolder.Messages && Selected is { } sel)
+        {
+            if (sel.Model.LastTime == DateTimeOffset.MinValue && !next.Contains(sel)) next.Insert(0, sel);
+            else if (selectedWasKnown && (!next.Contains(sel) || !sel.Model.IsKnownContact))
+                Selected = null;
+        }
+        _updatingSidebar = true;
+        try { Sync(Conversations, next); }
+        finally { _updatingSidebar = false; }
         RefreshVisible();   // a pin or unpin on the Mac changes no list membership, only Model
         OnPropertyChanged(nameof(UnreadTotal));
-        if (needFaces.Count > 0) QueueAvatars(needFaces);
         if (!live) return;   // a snapshot never raises toasts, and the first live load stays quiet too
         Notify(convs);
         _firstLoad = false;
@@ -365,6 +530,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         for (var i = 0; i < source.Count; i++)
         {
+            if (i < target.Count && ReferenceEquals(target[i], source[i])) continue;
             var at = target.IndexOf(source[i]);
             if (at == i) continue;
             if (at >= 0) target.Move(at, i);
@@ -414,74 +580,150 @@ public sealed partial class MainViewModel : ObservableObject
         if (a.PreviewFailed) { a.OpenCommand.Execute(null); return; }
         Viewing = a;
         _ = a.LoadFullAsync();
+        RefreshViewerPreload();
     }
 
-    [RelayCommand] private void CloseViewer() => Viewing = null;
+    [RelayCommand]
+    private void CloseViewer()
+    {
+        Viewing = null;
+        RefreshViewerPreload();
+    }
     [RelayCommand] private void PreviousImage() => Step(-1);
     [RelayCommand] private void NextImage() => Step(1);
 
     private void Step(int delta)
     {
         var all = ThreadImages();
-        var i = ViewingIndex + delta;
-        if (ViewingIndex >= 0 && i >= 0 && i < all.Count) ViewImage(all[i]);
+        var index = Viewing is null ? -1 : all.IndexOf(Viewing);
+        var target = index + delta;
+        if (index >= 0 && target >= 0 && target < all.Count) ViewImage(all[target]);
+    }
+
+    partial void OnSelectedChanging(ConversationViewModel? oldValue, ConversationViewModel? newValue)
+    {
+        if (oldValue is not null && (HasDraft || ReplyTarget is not null))
+            _drafts[oldValue.Id] = (ComposerText, PendingFiles.ToArray(), ReplyTarget);
     }
 
     partial void OnSelectedChanged(ConversationViewModel? value)
     {
+        _threadModels = [];
+        _lastReadAttempt = null;
+        SetViewerPreload([]);
+        _threadRequest?.Cancel();
+        _threadRequest = null;
+        _displayCount = DisplayPage;
+        _readLimit = ThreadLimit;
+        HasEarlier = false;
         Viewing = null;
         Messages.Clear();
+        ComposerText = "";
         PendingFiles.Clear();
         ReplyTarget = null;
-        _threadModels = [];
         OnPropertyChanged(nameof(CanCompose));
+        OnPropertyChanged(nameof(ShowComposer));
+        IsLoadingThread = false;
         if (value is null) return;
+        if (!IsReadOnlyFolder && _drafts.Remove(value.Id, out var draft))
+        {
+            ComposerText = draft.Text;
+            foreach (var file in draft.Files) PendingFiles.Add(file);
+            ReplyTarget = draft.Reply;
+        }
         Notifier.Clear(value.Id);
-        IReadOnlyList<Message>? cached;
-        lock (_dataLock) _threadCache.TryGetValue(value.Id, out cached);
-        if (cached is not null) ApplyThread(value, cached);   // instant; the live copy replaces it below
-        _ = LoadThreadAsync(value, quiet: cached is not null);
+        var cached = TouchCachedThread(value.Id);
+        if (cached is not null)
+        {
+            ApplyThread(value, cached.Rows);
+            if (cached.Generation == Interlocked.Read(ref _generation))
+            {
+                ObserveVisibleThread();
+                return;
+            }
+        }
+        _ = LoadThreadAsync(value, quiet: Messages.Count > 0);
     }
 
-    private async Task LoadThreadAsync(ConversationViewModel conv, bool quiet)
+    public async Task LoadEarlierAsync()
     {
-        if (!quiet) IsLoadingThread = true;
+        if (!HasEarlier || Selected is not { } conv || IsLoadingThread) return;
+        _displayCount += DisplayPage;
+        if (_threadModels.Count >= _displayCount || !CanReadMore(conv))
+        {
+            ApplyThread(conv, _threadModels);
+            return;
+        }
+        await LoadThreadAsync(conv, quiet: false, limit: _readLimit + ThreadLimit);
+    }
+
+    private bool CanReadMore(ConversationViewModel conv) =>
+        conv.Model.MessageCount > _readLimit || (conv.Model.MessageCount == 0 && _threadModels.Count >= _readLimit);
+
+    private async Task LoadThreadAsync(ConversationViewModel conv, bool quiet, int? limit = null)
+    {
+        if (_stopped) return;
+        int requestedLimit = limit ?? (_threadRequest is null ? _readLimit : _requested.Limit);
+        var request = (Generation: Interlocked.Read(ref _generation), Limit: requestedLimit);
+        if (_threadRequest is not null && _requested == request) return;
+        _threadRequest?.Cancel();
+        using var cts = new CancellationTokenSource();
+        _threadRequest = cts;
+        _requested = request;
+        IsLoadingThread = !quiet;
+        var model = conv.Model;
         try
         {
-            IReadOnlyList<Message> msgs = ChatIds.IsValid(conv.Id) && conv.Model.LastTime != DateTimeOffset.MinValue
-                ? await _session.Client.ThreadAsync(conv.Id, ThreadLimit)
-                : [];
-            if (msgs.Count > 0) RememberThread(conv.Id, msgs);
-            await Ui.InvokeAsync(() =>
+            IReadOnlyList<Message> msgs = [];
+            if (ChatIds.IsValid(model.Id) && model.LastTime != DateTimeOffset.MinValue)
             {
-                if (Selected != conv) return;
-                ApplyThread(conv, msgs);
-            });
-            await MarkSeenAsync(conv, msgs);
+                var preload = _preload;
+                if (request.Limit == ThreadLimit && preload?.Chat == model.Id && preload.Generation == request.Generation)
+                {
+                    try { msgs = await preload.Read.WaitAsync(cts.Token); }
+                    catch (OperationCanceledException) when (!cts.IsCancellationRequested && !_stopped)
+                    {
+                        // A refreshed sidebar canceled the shared request while this thread was opening.
+                        msgs = await _session.Client.ThreadAsync(model.Id, request.Limit, cts.Token);
+                    }
+                }
+                else msgs = await _session.Client.ThreadAsync(model.Id, request.Limit, cts.Token);
+            }
+            if (cts.IsCancellationRequested || Selected != conv) return;
+            _readLimit = request.Limit;
+            RememberThread(model, msgs, request.Generation);
+            ApplyThread(conv, msgs);
+            ObserveVisibleThread();
         }
-        catch (Exception e) when (e is BridgeException or ArgumentException)
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception e) when (e is BridgeException or ArgumentException or IOException or System.Text.Json.JsonException)
         {
-            if (!quiet) await Ui.InvokeAsync(() => Banner = e.Message);
+            if (!quiet && !cts.IsCancellationRequested) Banner = e.Message;
         }
         finally
         {
-            if (!quiet) IsLoadingThread = false;
+            if (ReferenceEquals(_threadRequest, cts))
+            {
+                _threadRequest = null;
+                IsLoadingThread = false;
+            }
         }
     }
 
     private void ApplyThread(ConversationViewModel conv, IReadOnlyList<Message> msgs)
     {
         _threadModels = msgs;
+        HasEarlier = msgs.Count > _displayCount || CanReadMore(conv);
         var existing = new Dictionary<string, MessageViewModel>(StringComparer.Ordinal);
         foreach (var m in Messages.Where(m => !m.Key.StartsWith("pending:"))) existing.TryAdd(m.Key, m);
         var pending = Messages.Where(m => m.Key.StartsWith("pending:")).ToList();
-        var next = new List<MessageViewModel>(msgs.Count + pending.Count);
-        foreach (var m in msgs)
+        var next = new List<MessageViewModel>(Math.Min(msgs.Count, _displayCount) + pending.Count);
+        foreach (var m in msgs.TakeLast(_displayCount))
         {
             var key = m.Guid is { Length: > 0 } g ? g : m.Id.ToString();
             next.Add(existing.TryGetValue(key, out var vm) && vm.SameAs(m)
                 ? vm
-                : new MessageViewModel(m, _session.Client, _session.Cache, conv.Model.IsGroup) { Owner = this });
+                : new MessageViewModel(m, _session, conv.Model.IsGroup) { Owner = this });
         }
         // An optimistic bubble disappears once the Mac lists a sent message with its text.
         foreach (var p in pending)
@@ -491,8 +733,45 @@ public sealed partial class MainViewModel : ObservableObject
         }
         Decorate(next);
         Sync(Messages, next);
-        SendService = conv.Model.IsGroup ? "iMessage" : SendServiceSelector.For(msgs, _session.Config.PreferIMessage).Wire();
+        SendService = conv.Model.IsGroup ? "iMessage" : SendServiceSelector.For(msgs.Count > ThreadLimit ? msgs.TakeLast(ThreadLimit).ToList() : msgs, _session.Config.PreferIMessage).Wire();
         ThreadUpdated?.Invoke();
+        if (Selected == conv) RefreshViewerPreload();
+    }
+
+    private void RefreshViewerPreload()
+    {
+        if (_stopped) return;
+        if (Viewing is { } current)
+        {
+            var images = ThreadImages();
+            var index = images.IndexOf(current);
+            if (index < 0)
+            {
+                // A live thread refresh can replace the bubble while its photo is open.
+                index = images.FindIndex(a => a.Metadata.Id == current.Metadata.Id);
+                Viewing = index >= 0 ? images[index] : null;
+                if (Viewing is { } replacement) _ = replacement.LoadFullAsync();
+            }
+            if (index >= 0)
+            {
+                var neighbors = new List<AttachmentMeta>(2);
+                if (index + 1 < images.Count) neighbors.Add(images[index + 1].Metadata);
+                if (index > 0) neighbors.Add(images[index - 1].Metadata);
+                SetViewerPreload(neighbors.ToArray());
+                return;
+            }
+        }
+        SetViewerPreload(RecentPhotos(_threadModels).Take(ViewerPhotosPerThread).ToArray());
+    }
+
+    private void SetViewerPreload(AttachmentMeta[] photos)
+    {
+        if (_viewerCandidates.Select(a => a.Id).SequenceEqual(photos.Select(a => a.Id))) return;
+        _viewerPreload?.Cancel();
+        _viewerPreload?.Dispose();
+        _viewerCandidates = photos;
+        _viewerPreload = photos.Length == 0 ? null : new CancellationTokenSource();
+        if (_viewerPreload is not null) _ = _session.ViewerPhotos.WarmAsync(photos, _viewerPreload.Token);
     }
 
     /// <summary>
@@ -524,24 +803,51 @@ public sealed partial class MainViewModel : ObservableObject
 
     private static string SenderKey(MessageViewModel m) => m.IsMine ? "\u0001me" : m.Model.Handle ?? m.Sender;
 
-    private async Task MarkSeenAsync(ConversationViewModel conv, IReadOnlyList<Message> msgs)
+    private bool ReadingThread => !_stopped && !IsReadOnlyFolder && !IsViewing && _threadModels.Count != 0
+        && IsWindowActive() && IsThreadEndVisible();
+
+    internal void ObserveVisibleThread()
     {
-        var latestInbound = msgs.LastOrDefault(m => !m.FromMe);
+        if (Selected is not { } conv || !ReadingThread) return;
         _marks.MarkSeen(conv.Id, conv.Model.LastTime);
-        await Ui.InvokeAsync(() =>
+        if (!conv.LocallySeen)
         {
             conv.LocallySeen = true;
             OnPropertyChanged(nameof(UnreadTotal));
-        });
-        // Optional: tell the Mac too (syncs to the phone; raises Messages on the Mac).
-        if (_session.Config.PushRead && conv.Model.Unread > 0 && latestInbound is not null)
-            await _session.Client.MarkReadAsync(conv.Id, latestInbound.Ts);
+        }
+        if (_session.Config.PushRead && _readSync.IsCompleted) _readSync = SyncVisibleReadsAsync();
+    }
+
+    private async Task SyncVisibleReadsAsync()
+    {
+        // The bridge selects a conversation in Messages. Serialize selections and recheck what
+        // is on screen before following up if another message arrives during a slow Mac read.
+        try
+        {
+            while (Selected is { } conv && ReadingThread)
+            {
+                var inbound = _threadModels.TakeLast(_displayCount).LastOrDefault(m => !m.FromMe);
+                if (inbound is null || inbound.Time == DateTimeOffset.MinValue) return;
+                if (conv.Model.Unread == 0 && inbound.Read != false) { _lastReadAttempt = null; return; }
+                var stamp = (conv.Id, inbound.Id, inbound.Ts);
+                if (_lastReadAttempt == stamp) return;
+                _lastReadAttempt = stamp;
+                var result = await _session.Client.MarkReadAsync(conv.Id, inbound.Ts, _readLifetime.Token);
+                if (!result.Ok && !_stopped && Selected == conv)
+                    Banner = $"Couldn’t mark this conversation read on the Mac. {result.Error}";
+            }
+        }
+        catch (OperationCanceledException) when (_readLifetime.IsCancellationRequested) { }
     }
 
     // ------------------------------------------------------------ actions
 
     [RelayCommand]
-    private Task RefreshAsync() => ReloadAsync();
+    private Task RefreshAsync()
+    {
+        if (_readSync.IsCompleted) _lastReadAttempt = null;
+        return ReloadAsync();
+    }
 
     [RelayCommand]
     private async Task MarkAllReadAsync()
@@ -570,6 +876,7 @@ public sealed partial class MainViewModel : ObservableObject
             to = new string(to.Where(ch => char.IsAsciiDigit(ch) || ch == '+').ToArray());
         if (!to.StartsWith('+') && to.Length == 10 && to.All(char.IsAsciiDigit)) to = "+1" + to;
         if (!ChatIds.IsValid(to) || ChatIds.IsGroupChat(to)) { Banner = "Enter a phone number (+15551234567) or an email address"; return; }
+        ShowInbox();
         var existing = Conversations.FirstOrDefault(c => c.Id == to);
         if (existing is null)
         {
@@ -583,12 +890,17 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task SendAsync()
     {
-        if (Selected is not { } conv || !conv.Model.CanSend) return;
+        if (Selected is not { } conv || !CanCompose) return;
         var text = ComposerText.Trim();
         var files = PendingFiles.ToList();
         if (text.Length == 0 && files.Count == 0) return;
         var service = conv.Model.IsGroup ? Core.Logic.SendService.IMessage : SendServiceSelector.Normalize(SendService);
         var reply = ReplyTarget;
+        if (reply is not null && files.Count > 0)
+        {
+            Banner = "Threaded replies support text. Remove the attachments or cancel the reply to send them separately.";
+            return;
+        }
         ComposerText = "";
         PendingFiles.Clear();
         ReplyTarget = null;
@@ -619,7 +931,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var m = new Message { Ts = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"), FromMe = true, Text = text,
             Chat = conv.Id, Service = service.Wire() };
-        var vm = new MessageViewModel(m, _session.Client, _session.Cache, conv.Model.IsGroup, "pending:" + Guid.NewGuid().ToString("N"))
+        var vm = new MessageViewModel(m, _session, conv.Model.IsGroup, "pending:" + Guid.NewGuid().ToString("N"))
         { Pending = true, Owner = this };
         Messages.Add(vm);
         Decorate(Messages.ToList());
@@ -630,7 +942,7 @@ public sealed partial class MainViewModel : ObservableObject
     private static void Settle(MessageViewModel bubble, ActionResult r)
     {
         bubble.Pending = false;
-        if (!r.Ok) bubble.Failure = r.Online ? $"Not sent: {r.Error}" : "Not sent: the Mac is unreachable";
+        if (!r.Ok) bubble.Failure = r.Online ? $"Send unconfirmed. {r.Error}" : "Send unconfirmed. The Mac is unreachable.";
     }
 
     [RelayCommand]
@@ -646,7 +958,15 @@ public sealed partial class MainViewModel : ObservableObject
     private void CancelReply() => ReplyTarget = null;
 
     [RelayCommand]
-    private void ReplyTo(MessageViewModel m) => ReplyTarget = m;
+    private async Task ReplyToAsync(MessageViewModel m)
+    {
+        if (!m.RepliesEnabled || !Messages.Contains(m)) return;
+        var conversation = Selected;
+        var support = await _session.Client.CheckThreadedRepliesAsync();
+        if (_stopped || Selected != conversation) return;
+        if (!support.Ok) { Banner = support.Error; return; }
+        ReplyTarget = Messages.FirstOrDefault(row => row.Model.Guid == m.Model.Guid && row.RepliesEnabled);
+    }
 
     [RelayCommand]
     private void CopyText(MessageViewModel m)
@@ -656,21 +976,36 @@ public sealed partial class MainViewModel : ObservableObject
 
     public async Task ReactToAsync(MessageViewModel m, string kind)
     {
-        if (!Enum.TryParse<TapbackKind>(kind, true, out var k)) return;
-        var mine = m.Model.Tapbacks?.Any(t => t.FromMe && Map(t.Emoji) == k) == true;
+        if (!m.TapbacksEnabled || !Messages.Contains(m) || !Enum.TryParse<TapbackKind>(kind, true, out var k)
+            || !ClassicReactions.TryGetValue(k, out var glyph)) return;
+        var mine = HasOwnReaction(m, glyph);
         var r = await _session.Client.ReactAsync(m.Model, k, remove: mine);
         if (!r.Ok) Banner = "Tapback failed: " + r.Error;
+        else if (!mine) ReactionAdded?.Invoke(glyph);
     }
 
-    private static TapbackKind? Map(string emoji) => emoji switch
+    internal Task<ActionResult> CheckCustomReactionsAsync() => _session.Client.CheckCustomReactionsAsync();
+
+    internal async Task ReactWithEmojiAsync(MessageViewModel target, string glyph, string name)
     {
-        "❤️" or "❤" => TapbackKind.Love,
-        "👍" => TapbackKind.Like,
-        "👎" => TapbackKind.Dislike,
-        "😂" => TapbackKind.Laugh,
-        "‼️" => TapbackKind.Emphasize,
-        "❓" => TapbackKind.Question,
-        _ => null,
+        // A watch refresh may have replaced the bubble while the picker was open.
+        var m = Messages.FirstOrDefault(row => row.Model.Guid == target.Model.Guid);
+        if (m?.TapbacksEnabled != true) return;
+        foreach (var (kind, classic) in ClassicReactions)
+            if (classic == glyph) { await ReactToAsync(m, kind.ToString()); return; }
+        var remove = HasOwnReaction(m, glyph);
+        var result = await _session.Client.ReactWithEmojiAsync(m.Model, glyph, name, remove);
+        if (!result.Ok) Banner = "Tapback failed: " + result.Error;
+        else if (!remove) ReactionAdded?.Invoke(glyph);
+    }
+
+    private static bool HasOwnReaction(MessageViewModel message, string glyph) =>
+        message.Model.Tapbacks?.Any(t => t.FromMe && t.Emoji.Replace("\uFE0F", "") == glyph.Replace("\uFE0F", "")) == true;
+
+    private static readonly Dictionary<TapbackKind, string> ClassicReactions = new()
+    {
+        [TapbackKind.Love] = "❤️", [TapbackKind.Like] = "👍", [TapbackKind.Dislike] = "👎",
+        [TapbackKind.Laugh] = "😂", [TapbackKind.Emphasize] = "‼️", [TapbackKind.Question] = "❓",
     };
 
     [RelayCommand]
