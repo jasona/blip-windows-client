@@ -15,9 +15,11 @@ namespace Blip.Windows.Views;
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
+    private Flyout? _emojiFlyout;
     private bool _stickToBottom = true;
     private bool _syncingList;
-    private readonly UiState _ui = UiState.Load();
+    private bool _selectionQueued;
+    private readonly UiState _ui;
 
     /// <summary>Tiles per row in the pinned grid: grows as the sidebar widens.</summary>
     public static readonly StyledProperty<int> PinnedColumnsProperty =
@@ -41,8 +43,11 @@ public partial class MainWindow : Window
     // For the XAML previewer only.
     public MainWindow() : this(null!) { }
 
-    public MainWindow(MainViewModel vm)
+    public MainWindow(MainViewModel vm) : this(vm, UiState.Load()) { }
+
+    internal MainWindow(MainViewModel vm, UiState ui)
     {
+        _ui = ui;
         NewMessageCommand = new RelayCommand(() => ShowNewMessage(true));
         FocusSearchCommand = new RelayCommand(() => { SearchBox.Focus(); SearchBox.SelectAll(); });
         InitializeComponent();
@@ -69,19 +74,38 @@ public partial class MainWindow : Window
         Closing += (_, _) => SaveLayout();
         DataContext = vm;
         if (vm is null) return;
+        vm.ReactionAdded += _ui.RememberEmoji;
+        Closed += (_, _) => vm.ReactionAdded -= _ui.RememberEmoji;
         vm.PinnedConversations.CollectionChanged += (_, _) => LayoutPins();
-        vm.VisibleConversations.CollectionChanged += (_, _) => Dispatcher.UIThread.Post(SyncListSelection);
+        vm.VisibleConversations.CollectionChanged += (_, _) =>
+        {
+            if (_selectionQueued) return;
+            _selectionQueued = true;
+            Dispatcher.UIThread.Post(() => { _selectionQueued = false; SyncListSelection(); });
+        };
         vm.IsWindowActive = () => Dispatcher.UIThread.CheckAccess()
             ? IsActive && IsVisible
             : Dispatcher.UIThread.Invoke(() => IsActive && IsVisible);
+        bool AtThreadEnd() => ThreadScroll.Viewport.Height > 0
+            && ThreadScroll.Offset.Y >= ThreadScroll.Extent.Height - ThreadScroll.Viewport.Height - 24;
+        vm.IsThreadEndVisible = () => _stickToBottom && ThreadScroll.IsEffectivelyVisible && AtThreadEnd();
+        Activated += (_, _) => Dispatcher.UIThread.Post(vm.ObserveVisibleThread, DispatcherPriority.Background);
         vm.SetClipboard = text => Clipboard?.SetTextAsync(text) ?? Task.CompletedTask;
-        vm.ThreadUpdated += () => Dispatcher.UIThread.Post(() => { if (_stickToBottom) ThreadScroll.ScrollToEnd(); }, DispatcherPriority.Background);
+        vm.ThreadUpdated += () => Dispatcher.UIThread.Post(() =>
+        {
+            if (_stickToBottom) ThreadScroll.ScrollToEnd();
+            vm.ObserveVisibleThread();
+        }, DispatcherPriority.Background);
         vm.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(MainViewModel.Selected)) { _stickToBottom = true; SyncListSelection(); Composer.Focus(); }
+            if (e.PropertyName == nameof(MainViewModel.Selected)) { _emojiFlyout?.Hide(); _stickToBottom = true; SyncListSelection(); Composer.Focus(); }
             // The viewer takes the keyboard while it is up, and hands it back to the composer.
             if (e.PropertyName == nameof(MainViewModel.IsViewing))
-                Dispatcher.UIThread.Post(() => { if (vm.IsViewing) Viewer.Focus(); else Composer.Focus(); });
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (vm.IsViewing) Viewer.Focus();
+                    else { Composer.Focus(); vm.ObserveVisibleThread(); }
+                });
         };
         ThreadScroll.ScrollChanged += (_, e) =>
         {
@@ -93,7 +117,8 @@ public partial class MainWindow : Window
                 if (_stickToBottom) Dispatcher.UIThread.Post(() => ThreadScroll.ScrollToEnd(), DispatcherPriority.Background);
             }
             else
-                _stickToBottom = ThreadScroll.Offset.Y >= ThreadScroll.Extent.Height - ThreadScroll.Viewport.Height - 24;
+                _stickToBottom = AtThreadEnd();
+            if (_stickToBottom) vm.ObserveVisibleThread();
         };
         Composer.AddHandler(KeyDownEvent, OnComposerKey, RoutingStrategies.Tunnel);
         AddHandler(KeyDownEvent, OnViewerKey, RoutingStrategies.Tunnel);
@@ -149,6 +174,39 @@ public partial class MainWindow : Window
             ConversationList.SelectedItem = sel is not null && _vm.VisibleConversations.Contains(sel) ? sel : null;
         }
         finally { _syncingList = false; }
+    }
+
+    private void OnAvatarLoaded(object? sender, RoutedEventArgs e) => RequestAvatar(sender);
+    private void OnAvatarContextChanged(object? sender, EventArgs e) => RequestAvatar(sender);
+
+    private void RequestAvatar(object? sender)
+    {
+        if (sender is Control { IsLoaded: true, DataContext: ConversationViewModel row }) _vm?.RequestAvatar(row);
+    }
+
+    private void OnPreviewViewport(object? sender, Avalonia.Layout.EffectiveViewportChangedEventArgs e)
+    {
+        if (sender is Control { DataContext: AttachmentViewModel image } control)
+            image.SetPhotoVisible(e.EffectiveViewport.Intersects(new Rect(control.Bounds.Size)));
+    }
+
+    private void OnPreviewUnloaded(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Control { DataContext: AttachmentViewModel image }) image.SetPhotoVisible(false);
+    }
+
+    private async void OnLoadEarlier(object? sender, RoutedEventArgs e)
+    {
+        var selection = _vm.Selected;
+        var anchor = ThreadList.GetRealizedContainers().FirstOrDefault(row =>
+            row.TranslatePoint(default, ThreadScroll) is { } p && p.Y + row.Bounds.Height > 0);
+        var before = anchor?.TranslatePoint(default, ThreadScroll);
+        _stickToBottom = false;
+        await _vm.LoadEarlierAsync();
+        if (_vm.Selected != selection) return;
+        ThreadScroll.UpdateLayout();
+        if (before is { } old && anchor?.TranslatePoint(default, ThreadScroll) is { } current)
+            ThreadScroll.Offset = ThreadScroll.Offset.WithY(ThreadScroll.Offset.Y + current.Y - old.Y);
     }
 
     private void OnListSelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -218,7 +276,7 @@ public partial class MainWindow : Window
     public void OpenConversation(string chat)
     {
         var c = _vm.Conversations.FirstOrDefault(x => x.Id == chat);
-        if (c is not null) _vm.Selected = c;
+        if (c is not null) { _vm.ShowInbox(); _vm.Selected = c; }
     }
 
     private async void OnSettings(object? sender, RoutedEventArgs e) => await RequestSettings();
@@ -245,7 +303,7 @@ public partial class MainWindow : Window
     }
 
     private static bool OnControl(object? source) =>
-        source is Visual v && (v.FindAncestorOfType<Button>(true) is not null || v.FindAncestorOfType<TextBox>(true) is not null);
+        source is Visual v && (v.FindAncestorOfType<Button>(true) is not null || v.FindAncestorOfType<TextBox>(true) is not null || v.FindAncestorOfType<ComboBox>(true) is not null);
 
     private void OnNewMessageGo(object? sender, RoutedEventArgs e)
     {
@@ -263,6 +321,12 @@ public partial class MainWindow : Window
 
     private void OnComposerKey(object? sender, KeyEventArgs e)
     {
+        if (e.Key == Key.E && e.KeyModifiers == (KeyModifiers.Control | KeyModifiers.Shift))
+        {
+            e.Handled = true;
+            OpenComposerEmoji();
+            return;
+        }
         if (e.Key == Key.Enter && (e.KeyModifiers & KeyModifiers.Shift) == 0)
         {
             e.Handled = true;
@@ -276,6 +340,51 @@ public partial class MainWindow : Window
             e.Handled = true;
             _ = PasteAsync();
         }
+    }
+
+    private void OnInsertEmoji(object? sender, RoutedEventArgs e) => OpenComposerEmoji();
+
+    private void OpenComposerEmoji()
+    {
+        if (!_vm.CanCompose) return;
+        var conversation = _vm.Selected;
+        ShowEmojiPicker(EmojiButton, "Insert emoji", emoji =>
+        {
+            if (_vm.Selected != conversation || !_vm.CanCompose) return;
+            Composer.Focus();
+            Composer.SelectedText = emoji.Glyph;
+            _ui.RememberEmoji(emoji.Glyph);
+        });
+    }
+
+    private async void OnReactWithEmoji(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { DataContext: MessageViewModel { TapbacksEnabled: true } message }) return;
+        var conversation = _vm.Selected;
+        var support = await _vm.CheckCustomReactionsAsync();
+        if (_vm.Selected != conversation || !IsVisible) return;
+        if (!support.Ok) { _vm.Banner = support.Error; return; }
+        // Open after the native context menu has closed and returned focus.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_vm.Selected != conversation || !IsVisible) return;
+            var anchor = ThreadList.GetVisualDescendants().OfType<StackPanel>().FirstOrDefault(p =>
+                p.Classes.Contains("column") && p.DataContext is MessageViewModel row && row.Model.Guid == message.Model.Guid);
+            if (anchor is not null) ShowEmojiPicker(anchor, "React with emoji",
+                emoji => { _ = _vm.ReactWithEmojiAsync(message, emoji.Glyph, emoji.Name); });
+        });
+    }
+
+    private void ShowEmojiPicker(Control anchor, string title, Action<EmojiChoice> choose)
+    {
+        _emojiFlyout?.Hide();
+        var picker = new EmojiPicker(_ui.RecentEmoji);
+        var flyout = new Flyout { Content = picker, Placement = PlacementMode.Top };
+        _emojiFlyout = flyout;
+        flyout.Opened += (_, _) => picker.Open(title);
+        flyout.Closed += (_, _) => { if (_emojiFlyout == flyout) _emojiFlyout = null; };
+        picker.Picked += emoji => { flyout.Hide(); choose(emoji); };
+        flyout.ShowAt(anchor);
     }
 
     /// <summary>

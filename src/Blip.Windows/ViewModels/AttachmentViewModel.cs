@@ -2,6 +2,7 @@ using Avalonia.Media.Imaging;
 using Blip.Core;
 using Blip.Core.Cache;
 using Blip.Core.Protocol;
+using Blip.Windows.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
@@ -9,10 +10,13 @@ namespace Blip.Windows.ViewModels;
 
 public sealed partial class AttachmentViewModel : ObservableObject
 {
-    public const int PreviewDim = 800;
+    public const int PreviewDim = ImagePreviews.Dimension;
     /// <summary>Long edge the in-app viewer asks for: sharp on a 4K screen, a fraction of a full HEIC.</summary>
-    public const int ViewerDim = 2560;
-    private Task? _full;
+    public const int ViewerDim = ImagePreviews.ViewerDimension;
+    private Task? _preview;
+    private CancellationTokenSource? _visiblePhoto;
+    private readonly ImagePreviews _previews;
+    private readonly ImagePreviews _viewerPhotos;
     private readonly AttachmentMeta _meta;
     private readonly BlipClient _client;
     private readonly AttachmentCache _cache;
@@ -26,36 +30,50 @@ public sealed partial class AttachmentViewModel : ObservableObject
     public Bitmap? Shown => FullImage ?? Image;
     partial void OnImageChanged(Bitmap? value) => OnPropertyChanged(nameof(Shown));
 
-    public AttachmentViewModel(AttachmentMeta meta, BlipClient client, AttachmentCache cache)
+    public AttachmentViewModel(AttachmentMeta meta, BlipSession session)
     {
-        _meta = meta; _client = client; _cache = cache;
-        if (IsImage) _ = LoadPreviewAsync();
+        _meta = meta; _client = session.Client; _cache = session.Cache;
+        _previews = session.Previews;
+        _viewerPhotos = session.ViewerPhotos;
+        if (IsImage) _image = _previews.Cached(meta.Id!);
     }
 
     public string Name => _meta.Name;
+    internal AttachmentMeta Metadata => _meta;
     public string Detail => Formatting.Size(_meta.Bytes);
-    public bool IsImage => _meta.IsImage && _meta.Id is not null && _meta.Sticker is null;
+    public bool IsImage => ImagePreviews.Supports(_meta);
     public bool IsChip => !IsImage;
     public string Glyph => _meta.IsAudio ? "🎵" : _meta.IsImage ? "🖼️" : "📄";
 
+    public void RequestPreview()
+    {
+        if (IsImage && Image is null) _preview ??= LoadPreviewAsync();
+    }
+
+    internal void SetPhotoVisible(bool visible)
+    {
+        if (!visible)
+        {
+            _visiblePhoto?.Cancel();
+            _visiblePhoto?.Dispose();
+            _visiblePhoto = null;
+        }
+        else if (IsImage && _visiblePhoto is null)
+        {
+            RequestPreview();
+            _visiblePhoto = new CancellationTokenSource();
+            _ = _viewerPhotos.WarmAsync([_meta], _visiblePhoto.Token);
+        }
+    }
+
     private async Task LoadPreviewAsync()
     {
-        try
+        var image = await _previews.GetAsync(_meta);
+        await Services.Ui.InvokeAsync(() =>
         {
-            var path = await _cache.GetAsync(_meta.Id!, _meta.Name, PreviewDim,
-                async (s, ct) => (await _client.FetchAttachmentAsync(_meta.Id!, s, PreviewDim, ct: ct)).Ok);
-            if (path is null) { await Services.Ui.InvokeAsync(Unavailable); return; }
-            // Decode from memory so the cache file is not held open.
-            var bytes = await File.ReadAllBytesAsync(path);
-            var bmp = await Task.Run(() => Services.ImageDecode.ToWidth(bytes, 640));
-            await Services.Ui.InvokeAsync(() => Image = bmp);
-        }
-        catch
-        {
-            // Not an image we can draw (or the Mac could not convert it): say so, and let a click
-            // hand the file to its default app instead of opening an empty viewer.
-            await Services.Ui.InvokeAsync(Unavailable);
-        }
+            if (image is null) Unavailable();
+            else Image = image;
+        });
     }
 
     /// <summary>No inline preview: a click opens the file in its default app instead of the viewer.</summary>
@@ -68,22 +86,15 @@ public sealed partial class AttachmentViewModel : ObservableObject
     }
 
     /// <summary>A large copy for the in-app viewer. Once per attachment; failures leave the preview showing.</summary>
-    public Task LoadFullAsync() => _full ??= LoadFullCoreAsync();
-
-    private async Task LoadFullCoreAsync()
+    public async Task LoadFullAsync()
     {
-        if (!IsImage) return;
+        if (!IsImage || FullImage is not null) return;
         LoadingFull = true;
         try
         {
-            var path = await _cache.GetAsync(_meta.Id!, _meta.Name, ViewerDim,
-                async (s, ct) => (await _client.FetchAttachmentAsync(_meta.Id!, s, ViewerDim, ct: ct)).Ok);
-            if (path is null) { _full = null; return; }
-            var bytes = await File.ReadAllBytesAsync(path);
-            var bmp = await Task.Run(() => Services.ImageDecode.ToWidth(bytes, ViewerDim));
-            await Services.Ui.InvokeAsync(() => FullImage = bmp);
+            var image = await _viewerPhotos.GetAsync(_meta);
+            if (image is not null) await Services.Ui.InvokeAsync(() => FullImage = image);
         }
-        catch { _full = null; /* the preview stays; a later open tries again */ }
         finally { await Services.Ui.InvokeAsync(() => LoadingFull = false); }
     }
 

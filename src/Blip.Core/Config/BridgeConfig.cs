@@ -24,22 +24,19 @@ public sealed partial record BridgeConfig
     public string HostKey { get; init; } = "";
     public bool HideSpam { get; init; }
     public bool HideUnknown { get; init; }
-    /// <summary>imsg-react drives Messages through Accessibility: opt-in, as on Linux.</summary>
-    public bool Tapbacks { get; init; }
-    /// <summary>imsg-reply (native threaded reply): opt-in, as on Linux.</summary>
-    public bool Replies { get; init; }
+    /// <summary>Allow reactions through Messages on the Mac using Accessibility.</summary>
+    public bool Tapbacks { get; init; } = true;
+    /// <summary>Allow native threaded replies on Macs whose bridge provides imsg-reply.</summary>
+    public bool Replies { get; init; } = true;
     /// <summary>See SendServiceSelector rule 2.</summary>
     public bool PreferIMessage { get; init; }
     /// <summary>
-    /// Push "mark read" to the Mac when a conversation is opened. Opening one
-    /// conversation brings Messages to the front on the Mac (imsg-read --chat),
-    /// which is why the Linux client defaults to off as well.
+    /// Mark a visible conversation read in Messages on the Mac. This can bring Messages forward.
     /// </summary>
-    public bool PushRead { get; init; }
+    public bool PushRead { get; init; } = true;
     /// <summary>
     /// Keep an encrypted snapshot of the sidebar and recent threads on this PC so the window
-    /// opens instantly (Windows-only key). The app encrypts it with DPAPI for the current
-    /// Windows user; turning it off deletes the file.
+    /// opens quickly. Windows uses DPAPI and Linux uses the desktop keyring. Turning it off deletes the file.
     /// </summary>
     public bool LocalCache { get; init; } = true;
 

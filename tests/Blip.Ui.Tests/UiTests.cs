@@ -15,6 +15,49 @@ namespace Blip.Ui.Tests;
 
 public class UiTests
 {
+    [AvaloniaFact]
+    public async Task Sidebar_filter_picker_works_at_minimum_width()
+    {
+        var config = new BridgeConfig { Host = "test@localhost", KeyPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()) };
+        await using var session = new BlipSession(config, _ => false);
+        var vm = new MainViewModel(session);
+        var window = new MainWindow(vm) { Width = 800, Height = 540, SidebarWidth = UiState.MinSidebar };
+        window.Show();
+        var picker = window.FindControl<ComboBox>("FolderPicker")!;
+        Assert.Equal(new[] { "Messages", "Unknown Senders", "Transactions", "Promotions", "Spam" },
+            picker.Items.Select(item => item!.ToString()));
+        Assert.Equal("Messages", picker.SelectedItem?.ToString());
+        picker.Focus();
+        picker.IsDropDownOpen = true;
+        Shots.Capture(window, "message-filters");
+        picker.IsDropDownOpen = false;
+        var chat = new ConversationViewModel(new Blip.Core.Logic.Conversation { Id = "+15550100011", Title = "Pat", IsKnownContact = true });
+        var unknownPin = new ConversationViewModel(new Blip.Core.Logic.Conversation { Id = "+15550100022", Title = "Unsaved", Pinned = true });
+        vm.Conversations.Add(chat);
+        vm.Conversations.Add(unknownPin);
+        Assert.Same(chat, Assert.Single(vm.VisibleConversations));
+        Assert.Empty(vm.PinnedConversations);
+        vm.Filter = unknownPin.Id;
+        Assert.Empty(vm.VisibleConversations);
+        vm.Filter = "";
+        vm.Selected = chat;
+        vm.ComposerText = "Only for Pat";
+        picker.SelectedIndex = 4;
+        Shots.Pump();
+        Assert.True(vm.IsReadOnlyFolder);
+        Assert.False(vm.CanCompose);
+        Assert.NotEmpty(vm.FolderStatus);
+        Assert.False(window.FindControl<TextBox>("Composer")!.IsEffectivelyVisible);
+        picker.SelectedIndex = 0;
+        Assert.False(vm.IsReadOnlyFolder);
+        Assert.Empty(vm.FolderStatus);
+        vm.Selected = new ConversationViewModel(new Blip.Core.Logic.Conversation { Id = "+15550100022", Title = "Alex" });
+        Assert.Empty(vm.ComposerText);
+        vm.Selected = chat;
+        Assert.Equal("Only for Pat", vm.ComposerText);
+        window.Close();
+    }
+
     /// <summary>The reason for the Avalonia port: emoji must draw in colour, in read-only text AND while typing.</summary>
     [AvaloniaFact]
     public void Emoji_draw_in_colour_in_text_and_in_the_composer()
@@ -89,9 +132,9 @@ public class UiTests
         w.Show();
         vm.Start();
         await Shots.Settle(() => vm.Conversations.Count >= 8 && vm.Status == Blip.Core.Live.BridgeStatus.Online);
-        // Messages' five pins, in pin order, sit in the grid; the other three are the list.
+        // Messages' five pins, in pin order, sit in the grid; only the two remaining known conversations appear below them.
         Assert.Equal(["Maya Okafor", "Trail Crew", "Leo Brandt", "Priya Natarajan", "Book Club"], vm.PinnedConversations.Select(c => c.Title));
-        Assert.Equal(3, vm.VisibleConversations.Count);
+        Assert.Equal(2, vm.VisibleConversations.Count);
         Assert.Equal(["Maya", "Trail Crew"], vm.PinnedConversations.Take(2).Select(c => c.ShortTitle));
 
         var group = vm.Conversations.Single(c => c.Title == "Trail Crew");
@@ -139,17 +182,19 @@ public class UiTests
         await Shots.Settle(() => vm.Messages.Any(m => m.Text == "unread one") && !vm.IsLoadingThread);
         // The stub's photo is not a real image: the bubble must say so instead of staying blank.
         var photo = vm.Messages.SelectMany(m => m.Attachments).Single(a => a.Name == "photo.png");
+        w.GetVisualDescendants().OfType<Button>().Single(b => b.DataContext == photo && b.Classes.Contains("plain")).BringIntoView();
         await Shots.Settle(() => photo.Status.Length > 0 || photo.Image is not null);
         Assert.Null(photo.Image);
         Assert.Equal("preview unavailable", photo.Status);
         // A real photo, stored sideways with EXIF Orientation 6 as an iPhone does: it must stand upright.
         var real = vm.Messages.SelectMany(m => m.Attachments).Single(a => a.Name == "IMG_0042.jpeg");
+        var thumb = w.GetVisualDescendants().OfType<Button>().Single(b => b.DataContext == real && b.Classes.Contains("plain"));
+        thumb.BringIntoView();
         await Shots.Settle(() => real.Image is not null);
         Assert.True(real.Image!.PixelSize.Width > real.Image.PixelSize.Height, $"photo drawn {real.Image.PixelSize}, not upright");
         Shots.Capture(w, "main-dark-dm");
 
         // A click on a photo opens the viewer inside the window, with the large copy.
-        var thumb = w.GetVisualDescendants().OfType<Button>().Single(b => b.DataContext == real && b.Classes.Contains("plain"));
         thumb.Command!.Execute(thumb.CommandParameter);
         await Shots.Settle(() => real.FullImage is not null);
         Assert.Same(real, vm.Viewing);

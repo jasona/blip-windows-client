@@ -17,6 +17,31 @@ public class ClientTests
         return (new BlipClient(t, cfg ?? new BridgeConfig { Host = "you@your-mac" }), t);
     }
 
+    [Theory]
+    [InlineData(ConversationFolder.Messages, "+10000")]
+    [InlineData(ConversationFolder.UnknownSenders, "+10001,+10002,+10004")]
+    [InlineData(ConversationFolder.Transactions, "+10001")]
+    [InlineData(ConversationFolder.Promotions, "+10002")]
+    [InlineData(ConversationFolder.Spam, "+10003")]
+    public async Task Folder_membership_uses_the_Mac_filters_independently_of_inbox_settings(ConversationFolder folder, string ids)
+    {
+        var (client, transport) = Make(new BridgeConfig { Host = "user@mac", HideSpam = false, HideUnknown = false });
+        var regular = new ChatInfo { Id = "+10000", Service = "SMS", LastName = "Pat", LastText = "See you at the sale" };
+        var order = new ChatInfo { Id = "+10001", Service = "RCS", LastText = "Your order has shipped" };
+        var promo = new ChatInfo { Id = "+10002", Service = "SMS", LastText = "Save 25% off your next order" };
+        var junk = new ChatInfo { Id = "+10003", Service = "SMS", LastText = "Special offer" };
+        transport.Respond = call =>
+        {
+            if (!call.Args.Contains("chats")) return new BridgeResult(0,
+                Encoding.UTF8.GetBytes(call.Args.Contains("groups") ? "[]" : """{"chats":[]}"""), "");
+            List<ChatInfo> chats = [regular, new ChatInfo { Id = "+10004", Name = "Displayed business name", Pinned = true }];
+            if (!call.Args.Contains("--hide-unknown")) chats.AddRange([order, promo]);
+            if (!call.Args.Contains("--hide-spam")) chats.Add(junk);
+            return new BridgeResult(0, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(chats, BlipJson.Default.ListChatInfo), "");
+        };
+        Assert.Equal(ids.Split(','), (await client.FolderAsync(folder)).Select(row => row.Id).Order());
+    }
+
     [Fact]
     public async Task Text_rides_stdin_never_argv()
     {
@@ -107,13 +132,89 @@ public class ClientTests
     }
 
     [Fact]
-    public async Task Opt_in_features_are_refused_locally_when_off()
+    public async Task Disabled_reactions_and_replies_are_refused_locally()
     {
-        var (c, t) = Make();
+        var (c, t) = Make(new BridgeConfig { Tapbacks = false, Replies = false });
         var m = new Message { Guid = "g1" };
         Assert.False((await c.ReactAsync(m, TapbackKind.Love, false)).Ok);
+        Assert.False((await c.ReactWithEmojiAsync(m, "🚀", "rocket", false)).Ok);
         Assert.False((await c.ReplyAsync(m, "hi")).Ok);
         Assert.Empty(t.Calls);
+    }
+
+    [Fact]
+    public async Task Custom_reactions_probe_once_and_send_the_cluster_and_name_on_stdin()
+    {
+        var (client, transport) = Make(new BridgeConfig { Tapbacks = true });
+        transport.Respond = _ => new(0, "--emoji-stdin"u8.ToArray(), "");
+        var target = new Message { Guid = "guid-1" };
+        foreach (var remove in new[] { false, true })
+        {
+            Assert.True((await client.ReactWithEmojiAsync(target, "👩🏽‍💻", "woman technologist: medium skin tone", remove)).Ok);
+            var call = transport.Calls.Last();
+            Assert.Equal(BridgeTool.ImsgReact, call.Tool);
+            Assert.Equal(remove ? ["--guid", "guid-1", "--emoji-stdin", "--remove", "--yes"]
+                : new[] { "--guid", "guid-1", "--emoji-stdin", "--yes" }, call.Args);
+            using var json = System.Text.Json.JsonDocument.Parse(call.Stdin);
+            Assert.Equal("👩🏽‍💻", json.RootElement.GetProperty("emoji").GetString());
+            Assert.Equal("woman technologist: medium skin tone", json.RootElement.GetProperty("name").GetString());
+        }
+        Assert.Equal(3, transport.Calls.Count);
+        Assert.Equal(["--help"], transport.Calls[0].Args);
+    }
+
+    [Fact]
+    public async Task Older_bridges_offer_classic_reactions_after_custom_emoji_is_declined()
+    {
+        var (client, transport) = Make(new BridgeConfig { Tapbacks = true });
+        transport.Respond = _ => new(0, "love like dislike laugh emphasize question"u8.ToArray(), "");
+        var target = new Message { Guid = "guid-1" };
+        Assert.False((await client.ReactWithEmojiAsync(target, "🚀", "rocket", false)).Ok);
+        Assert.Single(transport.Calls);
+        Assert.True((await client.ReactAsync(target, TapbackKind.Love, false)).Ok);
+        Assert.Contains("love", transport.Calls[1].Args);
+    }
+
+    [Fact]
+    public async Task Send_timeout_is_reported_without_retrying()
+    {
+        var (c, t) = Make();
+        t.Respond = _ => throw new BridgeException(BridgeExit.TempFail, "imsg-send timed out");
+        var result = await c.SendTextAsync(Dm, "hello");
+        Assert.False(result.Ok);
+        Assert.True(result.Online);
+        Assert.Equal("imsg-send timed out", result.Error);
+        Assert.Single(t.Calls);
+    }
+
+    [Theory]
+    [InlineData("Messages got an error: AppleEvent timed out. (-1712)", "Open Messages")]
+    [InlineData("Not authorized to send Apple events to Messages. (-1743)", "Automation")]
+    public async Task Send_explains_the_Mac_automation_error(string error, string guidance)
+    {
+        var (c, t) = Make();
+        t.Respond = _ => new BridgeResult(1, [], error);
+        var result = await c.SendTextAsync(Dm, "hello");
+        Assert.False(result.Ok);
+        Assert.Contains(guidance, result.Error);
+        Assert.Single(t.Calls);
+    }
+
+    [Theory]
+    [InlineData(0, "  iMessage  id=example", "", true)]
+    [InlineData(0, "", "", false)]
+    [InlineData(1, "", "Automation denied", false)]
+    public async Task Messages_access_check_only_lists_services(int status, string stdout, string stderr, bool expected)
+    {
+        var (c, t) = Make();
+        t.Respond = _ => new BridgeResult(status, Encoding.UTF8.GetBytes(stdout), stderr);
+        var result = await c.CheckMessagesAccessAsync();
+        Assert.Equal(expected, result.Ok);
+        if (status != 0) Assert.Equal(stderr, result.Error);
+        var call = Assert.Single(t.Calls);
+        Assert.Equal(BridgeTool.ImsgSend, call.Tool);
+        Assert.Equal(["--list-services"], call.Args);
+        Assert.Empty(call.Stdin);
     }
 
     [Fact]

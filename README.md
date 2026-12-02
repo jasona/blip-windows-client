@@ -8,7 +8,7 @@ files, shows attachments, tapbacks, replies and read receipts, and updates in ab
 seconds when a message lands. As with Blip on Linux, the Mac does the iMessage work and
 Windows is a thin client. There's no server on the Mac, and nothing changes on the Mac beyond
 enrolling one more ssh key. The only message text kept on Windows is an optional
-DPAPI-encrypted startup snapshot (see [Startup cache](#startup-cache)).
+encrypted startup snapshot (see [Startup cache](#startup-cache)).
 
 It lives outside the Blip repository on purpose. The bridge stays upstream, and this client
 pins the bridge contract it was tested against (see [Compatibility](#compatibility)).
@@ -76,23 +76,22 @@ still missing.
 Settings live in `%APPDATA%\Blip\bridge.conf`. It uses the same `key=value` format and keys
 as the Linux `bridge.conf`, plus `port`, `host_key`, `push_read` and `local_cache`.
 
+### Message filters
+
+Use the **Messages** picker above the sidebar search to switch folders. Search and pins follow the selected folder. **Messages** shows direct conversations matched to a contact on your Mac and groups with at least one recognized participant. A direct conversation is still known when multiple saved cards share its number or email. If the cards agree on the first name and one surname expands the other’s initial, Blip uses the fuller name. Otherwise, conflicting names leave the number or email visible. The Mac’s Unknown Senders and Spam flags also keep a conversation out of Messages. **Unknown Senders** includes unrecognized conversations and those the Mac flagged as unknown. **Spam** follows the Mac’s spam flag. These filters use the bridge’s sidebar window (the newest 300 chats plus unread conversations on supported bridge versions).
+
+**Transactions** and **Promotions** use English-language rules on the latest incoming SMS, MMS, or RCS preview from a filtered or unidentified sender. For example, an order confirmation matches Transactions and a coupon matches Promotions. These are Blip classifications and can differ from your iPhone’s filtering extension. Spam is excluded from both.
+
 ### Startup cache
 
 The bridge has no incremental feed (`imsg watch` only says *something* changed), so the
 client makes startup fast locally instead:
 
-- **Photos** are cached in `%LOCALAPPDATA%\Blip\avatars`, named by a hash of the chat id,
-  and refreshed at most once a day. "No photo" is cached too. Each photo costs the Mac a
-  fresh process that scans the address book, so they're fetched two at a time, behind
-  thread loads and image previews.
-- **Snapshot** (`local_cache=on`, the default). The last sidebar and the newest 80 messages
-  of up to 20 recent conversations are saved to `%LOCALAPPDATA%\Blip\snapshot.bin`,
-  encrypted with DPAPI for the current Windows user. The window paints from it at launch,
-  then live data replaces it within a second or two. A snapshot from another Mac or other
-  hide filters is ignored. Turning the option off in Settings deletes the file.
-- **Warm threads.** After the first live load, the newest 8 conversations are fetched one
-  at a time, so opening them is instant. Opening any conversation shows its last known copy
-  at once while the live copy loads.
+- **Sidebar and recent threads.** With `local_cache=on`, Blip opens from an encrypted snapshot while it refreshes from the Mac. Windows uses DPAPI. On Linux the snapshot is under the account's local application data directory, normally `~/.local/share/Blip/snapshot.bin`. Its AES-GCM key lives in the desktop keyring via `secret-tool`. If the keyring is unavailable, live loading still works. Turning off the cache deletes the snapshot.
+- **Conversation history.** Blip preloads the five most recently active conversations in each filter as its list becomes ready. It reads one thread at a time and shares cached history when a conversation appears in several filters. Spam thread history stays in memory. Preloading preserves unread status. Opening a thread displays the newest 32 messages. **Load earlier messages** reveals more, fetching additional history as needed. Blip keeps up to 80 messages from each of up to 25 opened or preloaded threads. Reopening a current thread uses memory immediately. A change reported by the Mac invalidates its freshness so edits, receipts and reactions can refresh too.
+- **Filter lists.** Once Messages and the open thread are ready, Blip fetches the other four sidebar lists in the background. Opening a filter during that fetch uses the request already in progress. Subsequent updates refresh the selected filter and keep the others available from memory. With the startup cache enabled, these lists and their sidebar previews can appear immediately on the next launch while Blip checks for changes.
+- **Photos and attachments.** Blip loads contact and group photos as sidebar rows appear and caches those photos and missing-photo results on disk for a day. For each recent thread in every filter, Blip preloads up to four of the newest image previews from the 32 messages initially shown. One background thumbnail transfer runs at a time. Blip saves the JPEG previews in its 500 MiB attachment cache (normally `~/.local/share/Blip/att` on Linux) and reuses them after a restart. The cache evicts the least recently used files when it fills. Blip keeps up to 64 MiB of decoded previews in memory for quick display. Other previews load as you scroll.
+- **Photo viewer.** Opening a thread preloads and decodes the 2560-pixel viewer copies of its two newest photos among the 32 newest messages. A click shares any download in progress. Switching threads drops queued photos from the previous thread and lets its active download finish. Larger copies share the attachment disk cache across restarts. As you scroll, photos that come into view also queue their viewer copies. Opening a photo preloads the next and previous photos in viewer order. Each step moves that preload window, and closing the viewer drops queued neighbor requests.
 
 Deleting any of these files is always safe: everything comes back from the Mac.
 
@@ -128,6 +127,12 @@ They skip themselves unless the stub's environment variables are set. With the s
 environment, `tests/Blip.Ui.Tests` also drives the real main and settings windows against the
 stub Mac and saves a screenshot of each screen.
 
+### Picking emoji and reacting
+
+Click the smiley in the composer or press **Ctrl+Shift+E** while typing. Search by English name, keyword, or emoji. Click a result or press **Enter** to insert the first match at the caret or replace selected text. Both pickers show your 21 most recently inserted emoji and added reactions first, newest first. Blip saves this list locally across restarts. The picker works offline and uses the bundled Unicode Emoji 17.0 catalog.
+
+Tapbacks are on by default. Right-click a message and choose **React with emoji**. The six classic Tapbacks use the classic bridge commands. **Choose emoji…** opens the searchable picker on Macs whose `imsg-react` supports `--emoji-stdin`. Choosing your current reaction again removes it. The Mac needs Accessibility permission for Tapbacks.
+
 ### Why Avalonia, and how emoji work
 
 WPF draws colour fonts in monochrome, so emoji came out black and white. Avalonia renders
@@ -152,10 +157,10 @@ including in text boxes. Two details make that hold everywhere:
 | Thread | Text with colour emoji (selectable, and in colour while typing too), inline image previews (HEIC converted on the Mac), file chips, tapbacks, inline-reply quotes, edited and unsent markers, send effects, link titles, "Read 4:42 PM" / "Delivered", failed-delivery flags. Your bubbles are green only for RCS; iMessage and SMS draw blue (display only: SMS threads still send as SMS) |
 | Send | Text (Enter; Shift+Enter for a newline), files by button, drag and drop or Ctrl+V (images and copied files), caption with the last file, SMS/RCS chosen by the same rules as Linux (`SendServiceSelector`), groups by their AppleScript GUID, new conversation to a number or email |
 | Live | Push within ~2 s, toasts for new messages (one per conversation, click to open; muted conversations stay quiet), tray icon with unread count, close-to-tray |
-| Opt-in | Tapbacks and threaded replies (right-click a bubble). These drive Messages through Accessibility, so they're off by default as on Linux. Mark-read-on-open (`push_read`) brings Messages to the front on the Mac, so it's off by default too, and opening a conversation clears its dot locally only. |
+| Reactions, replies and reads | Tapbacks, threaded replies, and **Sync reads and send read receipts** are on by default. You can turn each off in Settings. Right-click a message and choose **Reply** to send a threaded text reply through a Mac bridge that provides `imsg-reply`. Read syncing (`push_read`) marks a conversation read when its newest messages are visible in the active Blip window. This can bring Messages forward on the Mac. Background preloads and the Spam folder preserve unread status. Apple Messages controls outgoing iMessage receipts through its global and per-conversation **Send Read Receipts** settings. |
 | Look | Messages' bubbles (runs grouped per sender, tails, tapbacks on the corner, time on hover) on a Windows 11 window: Mica backdrop where available, title bar built into the sidebar and header, light and dark from the system. Ctrl+N new message, Ctrl+F search |
-| Startup | Opens from an encrypted snapshot, cached photos and prefetched threads, then refreshes live ([Startup cache](#startup-cache)) |
-| Safety | Host key pinning, a confined key, text on stdin only, message text on disk only DPAPI-encrypted (and only with `local_cache`), Mark-of-the-Web on every downloaded attachment, and program files (`.exe`, `.lnk`, `.js`, …) shown in Explorer but never launched |
+| Startup | Opens from an encrypted snapshot, cached photos and recently opened threads, then refreshes live ([Startup cache](#startup-cache)) |
+| Safety | Host key pinning, a confined key, text on stdin only, message text on disk only in the encrypted snapshot (and only with `local_cache`), Mark-of-the-Web on every downloaded attachment, and program files (`.exe`, `.lnk`, `.js`, …) shown in Explorer but never launched |
 
 ### Not yet
 
@@ -164,7 +169,7 @@ including in text boxes. Two details make that hold everywhere:
 - Message search UI. `BlipClient.SearchAsync` exists, but there's no screen for it yet.
 - Playing voice messages. iPhone audio is CAF, which Windows can't play by default; Linux
   re-encodes it with ffmpeg. For now it opens in your default app.
-- Sticker overlays, custom-emoji tapbacks, contact cards, Shared City, the security-code
+- Sticker overlays, contact cards, Shared City, the security-code
   autofill.
 - The self-thread duplicate fold (`dedupeSelfEcho` in collector.ts).
 

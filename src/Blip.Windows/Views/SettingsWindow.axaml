@@ -114,7 +114,7 @@
             <Rectangle Classes="rule" />
             <DockPanel Classes="option">
               <ToggleSwitch DockPanel.Dock="Right" IsChecked="{Binding PushRead}" />
-              <StackPanel><TextBlock Classes="title" Text="Mark read on the Mac" /><TextBlock Classes="hint" Text="When you open a conversation. This brings Messages to the front on the Mac." /></StackPanel>
+              <StackPanel><TextBlock Classes="title" Text="Sync reads and send read receipts" /><TextBlock Classes="hint" Text="Reading a thread brings Messages forward on your Mac. Messages sends receipts according to your settings for that conversation." /></StackPanel>
             </DockPanel>
           </StackPanel>
         </Border>
@@ -138,7 +138,7 @@
         <Border Classes="card" Padding="16,4">
           <DockPanel Classes="option">
             <ToggleSwitch DockPanel.Dock="Right" IsChecked="{Binding LocalCache}" />
-            <StackPanel><TextBlock Classes="title" Text="Open instantly" /><TextBlock Classes="hint" Text="Keep an encrypted copy of the conversation list and recent threads on this PC. Only your Windows sign-in can read it. Turning this off deletes it." /></StackPanel>
+            <StackPanel><TextBlock Classes="title" Text="Open instantly" /><TextBlock Classes="hint" Text="Keep an encrypted copy of the conversation list and recent threads on this PC. Protected by your Windows sign-in or Linux desktop keyring. Turning this off deletes it." /></StackPanel>
           </DockPanel>
         </Border>
       </StackPanel>

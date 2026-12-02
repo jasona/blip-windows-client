@@ -1,0 +1,36 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Blip.Windows" x:Class="Blip.Windows.Views.EmojiPicker" Width="304">
+  <UserControl.Styles>
+    <Style Selector="ListBoxItem"><Setter Property="Padding" Value="0"/><Setter Property="MinHeight" Value="0"/>
+      <Setter Property="Focusable" Value="False"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+    </Style>
+    <Style Selector="Button.emoji">
+      <Setter Property="Width" Value="40"/><Setter Property="Height" Value="40"/>
+      <Setter Property="Padding" Value="0"/><Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/><Setter Property="CornerRadius" Value="7"/>
+      <Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+  </UserControl.Styles>
+  <Grid RowDefinitions="Auto,Auto,200">
+    <TextBlock x:Name="Heading" FontWeight="SemiBold" FontSize="16" Margin="0,0,0,8" />
+    <TextBox Grid.Row="1" x:Name="Search" Watermark="Search emoji" AutomationProperties.Name="Search emoji"
+             TextChanged="OnSearch" KeyDown="OnSearchKey" Margin="0,0,0,8" />
+    <ListBox Grid.Row="2" x:Name="Results" Padding="0" BorderThickness="0" Background="Transparent"
+             ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Emoji results">
+      <ListBox.ItemTemplate>
+        <DataTemplate>
+          <ItemsControl ItemsSource="{Binding}">
+            <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate><DataTemplate>
+              <Button Classes="emoji" ToolTip.Tip="{Binding Name}" AutomationProperties.Name="{Binding Name}" Click="OnPick">
+                <TextBlock local:EmojiText.Text="{Binding Glyph}" FontSize="21" />
+              </Button>
+            </DataTemplate></ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </DataTemplate>
+      </ListBox.ItemTemplate>
+    </ListBox>
+    <TextBlock x:Name="Empty" Grid.Row="2" Text="No matching emoji" Classes="secondary"
+               VerticalAlignment="Center" HorizontalAlignment="Center" IsVisible="False"/>
+  </Grid>
+</UserControl>

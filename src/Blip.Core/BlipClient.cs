@@ -27,8 +27,12 @@ public enum TapbackKind { Love, Like, Dislike, Laugh, Emphasize, Question }
 /// </remarks>
 public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
 {
+    private readonly SavedContactResolver _contacts = new(transport);
+    private ActionResult? _customReactionSupport;
     public const int MaxTextChars = 4000;               // imsg-send refuses longer
     public const long MaxFileBytes = 100L * 1024 * 1024; // the Mac's ceiling both ways
+    // imsg-send allows 150 seconds for Messages to answer its Automation request.
+    private static readonly TimeSpan SendTimeout = TimeSpan.FromMinutes(3);
 
     public BridgeConfig Config { get; } = config;
 
@@ -54,8 +58,10 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
 
     // ------------------------------------------------------------ reads
 
-    public async Task<IReadOnlyList<ChatInfo>> ChatsAsync(int n = ConversationList.ChatListLimit, CancellationToken ct = default) =>
-        await QueryJsonAsync(BlipJson.Default.ListChatInfo, ImsgArgs("--json", "chats", n.ToString()), null, ct).ConfigureAwait(false);
+    public async Task<IReadOnlyList<ChatInfo>> ChatsAsync(int n = ConversationList.ChatListLimit, CancellationToken ct = default, bool inbox = false) =>
+        await QueryJsonAsync(BlipJson.Default.ListChatInfo,
+            inbox ? ["--json", "chats", n.ToString(), "--hide-spam", "--hide-unknown"] : ImsgArgs("--json", "chats", n.ToString()),
+            null, ct).ConfigureAwait(false);
 
     public async Task<IReadOnlyList<GroupInfo>> GroupsAsync(CancellationToken ct = default) =>
         await QueryJsonAsync(BlipJson.Default.ListGroupInfo, ImsgArgs("--json", "groups"), null, ct).ConfigureAwait(false);
@@ -63,18 +69,56 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
     public Task<ReadStateSnapshot> ReadStateAsync(CancellationToken ct = default) =>
         QueryJsonAsync(BlipJson.Default.ReadStateSnapshot, ImsgArgs("--json", "read-state"), null, ct);
 
+    /// <summary>Folder membership comes from explicit queries, independent of inbox hide settings.</summary>
+    public async Task<IReadOnlyList<Conversation>> FolderAsync(ConversationFolder folder, CancellationToken ct = default)
+    {
+        var inbox = await SidebarAsync(ct, inbox: true).ConfigureAwait(false);
+        if (folder == ConversationFolder.Messages) return inbox.Build().Where(c => c.IsKnownContact).ToList();
+        return (await CreateFolderIndex(inbox, ct).LoadAsync(folder).ConfigureAwait(false))[folder];
+    }
+
+    /// <summary>Share only reads taken for the same live inbox refresh.</summary>
+    public FolderIndex CreateFolderIndex(SidebarData inbox, CancellationToken ct = default)
+    {
+        Task<List<ChatInfo>> Chats(bool hideSpam)
+        {
+            List<string> args = ["--json", "chats", ConversationList.ChatListLimit.ToString()];
+            if (hideSpam) args.Add("--hide-spam");
+            return QueryJsonAsync(BlipJson.Default.ListChatInfo, args, null, ct);
+        }
+
+        return new FolderIndex(inbox, () => Chats(true), () => Chats(false),
+            () => Config.HideSpam || Config.HideUnknown
+                ? QueryJsonAsync(BlipJson.Default.ReadStateSnapshot, ["--json", "read-state"], null, ct)
+                : Task.FromResult(inbox.ReadState));
+    }
+
     /// <summary>Whether someone is logged in at the Mac's screen. Reads work either way; sends do not.</summary>
     public Task<SessionInfo> SessionAsync(CancellationToken ct = default) =>
         QueryJsonAsync(BlipJson.Default.SessionInfo, ["--json", "session"], null, ct);
 
-    /// <summary>The sidebar's raw inputs: chats + read-state + groups, fetched in parallel (the serve pool has two channels).</summary>
-    public async Task<SidebarData> SidebarAsync(CancellationToken ct = default)
+    /// <summary>Ask Messages to list its services over the same SSH connection used for a send.</summary>
+    public async Task<ActionResult> CheckMessagesAccessAsync(CancellationToken ct = default)
     {
-        var chats = ChatsAsync(ct: ct);
+        var r = await RunAsync(BridgeTool.ImsgSend, ["--list-services"], default, SendTimeout, ct).ConfigureAwait(false);
+        if (!r.Ok) return SendToolOutcome(r);
+        return string.IsNullOrWhiteSpace(r.Text)
+            ? ActionResult.Fail("Messages returned no services. Check the signed-in account in Messages on the Mac.")
+            : ActionResult.Success;
+    }
+
+    /// <summary>The sidebar's raw inputs: chats + read-state + groups, fetched in parallel (the serve pool has two channels).</summary>
+    public async Task<SidebarData> SidebarAsync(CancellationToken ct = default, bool inbox = false,
+        Func<SidebarData, Task>? showBeforeContactLookup = null)
+    {
+        var chats = ChatsAsync(ct: ct, inbox: inbox);
         var read = ReadStateAsync(ct);
         var groups = GroupsAsync(ct);
         await Task.WhenAll(chats, read, groups).ConfigureAwait(false);
-        return new SidebarData(chats.Result, read.Result, groups.Result);
+        var data = new SidebarData(chats.Result, read.Result, groups.Result);
+        if (!chats.Result.Any(SavedContactResolver.NeedsLookup)) return data;
+        if (showBeforeContactLookup is not null) await showBeforeContactLookup(data).ConfigureAwait(false);
+        return data with { Chats = await _contacts.ResolveAsync(chats.Result, ct).ConfigureAwait(false) };
     }
 
     /// <summary>The sidebar, built.</summary>
@@ -111,7 +155,7 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
         if (target.Error is { } err) return ActionResult.Fail(err);
         // --keep-dashes: the person's punctuation is theirs (upstream scrubs em dashes by default).
         var args = target.Args.Concat(["--yes", "--text-stdin", "--keep-dashes"]).ToList();
-        return Outcome(await RunAsync(BridgeTool.ImsgSend, args, Encoding.UTF8.GetBytes(text), TimeSpan.FromSeconds(90), ct).ConfigureAwait(false));
+        return SendToolOutcome(await RunAsync(BridgeTool.ImsgSend, args, Encoding.UTF8.GetBytes(text), SendTimeout, ct).ConfigureAwait(false));
     }
 
     /// <summary>Send a file (≤100 MB) with an optional caption. Bytes cross on stdin, never as a Mac path.</summary>
@@ -139,10 +183,25 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
             args.AddRange(["--text-stdin-bytes", cap.Length.ToString()]);
             stdin = [.. cap, .. bytes];
         }
-        return Outcome(await RunAsync(BridgeTool.ImsgSend, args, stdin, TimeSpan.FromMinutes(3), ct).ConfigureAwait(false));
+        return SendToolOutcome(await RunAsync(BridgeTool.ImsgSend, args, stdin, SendTimeout, ct).ConfigureAwait(false));
     }
 
-    /// <summary>Native threaded reply (opt-in: replies=on). Drives Messages through Accessibility.</summary>
+    private bool _replyToolAvailable;
+
+    public async Task<ActionResult> CheckThreadedRepliesAsync(CancellationToken ct = default)
+    {
+        if (!Config.Replies) return ActionResult.Fail("Enable threaded replies in Settings.");
+        if (_replyToolAvailable) return ActionResult.Success;
+        var help = await RunAsync(BridgeTool.ImsgReply, ["--help"], default, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+        if (!help.Ok)
+            return help.Status == BridgeExit.Usage && help.Reason.Contains("not a Blip tool", StringComparison.OrdinalIgnoreCase)
+                ? ActionResult.Fail("Threaded replies require a Mac bridge that provides imsg-reply.")
+                : Outcome(help);
+        _replyToolAvailable = true;
+        return ActionResult.Success;
+    }
+
+    /// <summary>Send a native threaded reply through Messages on the Mac.</summary>
     public async Task<ActionResult> ReplyAsync(Message to, string text, CancellationToken ct = default)
     {
         if (!Config.Replies) return ActionResult.Fail("replies are off: set replies=on");
@@ -153,7 +212,7 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
             Encoding.UTF8.GetBytes(text), TimeSpan.FromSeconds(90), ct).ConfigureAwait(false));
     }
 
-    /// <summary>Add or remove a classic tapback (opt-in: tapbacks=on).</summary>
+    /// <summary>Add or remove a classic tapback when reactions are enabled.</summary>
     public async Task<ActionResult> ReactAsync(Message to, TapbackKind kind, bool remove, CancellationToken ct = default)
     {
         if (!Config.Tapbacks) return ActionResult.Fail("tapbacks are off: set tapbacks=on");
@@ -162,6 +221,28 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
         if (remove) args.Add("--remove");
         args.Add("--yes");
         return Outcome(await RunAsync(BridgeTool.ImsgReact, args, default, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false));
+    }
+
+    public async Task<ActionResult> CheckCustomReactionsAsync(CancellationToken ct = default)
+    {
+        if (!Config.Tapbacks) return ActionResult.Fail("Enable Tapbacks in Settings.");
+        if (_customReactionSupport is { } cached) return cached;
+        var help = await RunAsync(BridgeTool.ImsgReact, ["--help"], default, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+        if (!help.Ok) return Outcome(help);
+        return _customReactionSupport = help.Text.Contains("--emoji-stdin", StringComparison.Ordinal)
+            ? ActionResult.Success : ActionResult.Fail("This Mac bridge supports the six classic Tapbacks. Update the bridge to use more emoji.");
+    }
+
+    public async Task<ActionResult> ReactWithEmojiAsync(Message to, string emoji, string name, bool remove, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(to.Guid)) return ActionResult.Fail("this message has no GUID");
+        var support = await CheckCustomReactionsAsync(ct).ConfigureAwait(false);
+        if (!support.Ok) return support;
+        var args = new List<string> { "--guid", to.Guid, "--emoji-stdin" };
+        if (remove) args.Add("--remove");
+        args.Add("--yes");
+        var json = JsonSerializer.SerializeToUtf8Bytes(new ReactEmoji(emoji, name), ServeJson.Default.ReactEmoji);
+        return Outcome(await RunAsync(BridgeTool.ImsgReact, args, json, TimeSpan.FromSeconds(90), ct).ConfigureAwait(false));
     }
 
     /// <summary>
@@ -241,10 +322,21 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
         {
             return await transport.RunAsync(tool, args, stdin, timeout, ct).ConfigureAwait(false);
         }
-        catch (BridgeOfflineException e)
+        catch (BridgeException e)
         {
-            return new BridgeResult(BridgeExit.Unavailable, [], e.Message);
+            return new BridgeResult(e.Status, [], e.Message);
         }
+    }
+
+    private static ActionResult SendToolOutcome(BridgeResult r)
+    {
+        if (r.Ok) return ActionResult.Success;
+        var reason = r.Reason;
+        if (reason.Contains("(-1712)", StringComparison.Ordinal))
+            return ActionResult.Fail("Messages on the Mac timed out (-1712). Open Messages there, dismiss any prompts, and quit and reopen it if unresponsive.");
+        if (reason.Contains("(-1743)", StringComparison.Ordinal))
+            return ActionResult.Fail("The Mac denied Automation access (-1743). Enable Messages under System Settings → Privacy & Security → Automation → sshd-keygen-wrapper.");
+        return r.Status == BridgeExit.NoPerm ? ActionResult.Fail(reason) : Outcome(r);
     }
 
     private static ActionResult Outcome(BridgeResult r) => r.Status switch

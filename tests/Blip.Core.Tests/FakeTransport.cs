@@ -12,6 +12,9 @@ internal sealed class FakeTransport : IBridgeTransport
 
     public List<Call> Calls { get; } = [];
     public Func<Call, BridgeResult> Respond { get; set; } = _ => new BridgeResult(0, [], "");
+    public Func<Call, CancellationToken, Task<BridgeResult>>? RespondToRunAsync { get; set; }
+    public Func<Call, CancellationToken, Task<BridgeResult>>? RespondToQueryAsync { get; set; }
+    public Func<Call, CancellationToken, Task<BridgeResult>>? RespondToStreamAsync { get; set; }
     public Channel<string> WatchLines { get; } = Channel.CreateUnbounded<string>();
     public Func<Exception?> WatchFailure { get; set; } = () => null;
     public int WatchStarts;
@@ -21,7 +24,7 @@ internal sealed class FakeTransport : IBridgeTransport
     {
         var c = new Call(tool, args.ToList(), stdin.ToArray(), false);
         lock (Calls) Calls.Add(c);
-        return Task.FromResult(Respond(c));
+        return RespondToRunAsync?.Invoke(c, ct) ?? Task.FromResult(Respond(c));
     }
 
     public async Task<BridgeResult> StreamAsync(BridgeTool tool, IReadOnlyList<string> args, Stream destination, long maxBytes,
@@ -29,7 +32,7 @@ internal sealed class FakeTransport : IBridgeTransport
     {
         var c = new Call(tool, args.ToList(), [], false);
         lock (Calls) Calls.Add(c);
-        var r = Respond(c);
+        var r = RespondToStreamAsync is null ? Respond(c) : await RespondToStreamAsync(c, ct);
         await destination.WriteAsync(r.Stdout, ct);
         return r with { Stdout = [] };
     }
@@ -51,7 +54,7 @@ internal sealed class FakeTransport : IBridgeTransport
     {
         var c = new Call(BridgeTool.Imsg, imsgArgs.ToList(), stdin is null ? [] : Encoding.UTF8.GetBytes(stdin), true);
         lock (Calls) Calls.Add(c);
-        return Task.FromResult(Respond(c));
+        return RespondToQueryAsync?.Invoke(c, ct) ?? Task.FromResult(Respond(c));
     }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;

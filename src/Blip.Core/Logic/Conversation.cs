@@ -8,6 +8,7 @@ public sealed record Conversation
     public required string Id { get; init; }
     public IReadOnlyList<string> Aliases { get; init; } = [];
     public required string Title { get; init; }
+    public bool IsKnownContact { get; init; }
     public bool IsGroup { get; init; }
     /// <summary>AppleScript GUID for groups; empty for DMs (and for a group the Mac did not list: not sendable).</summary>
     public string GroupGuid { get; init; } = "";
@@ -16,6 +17,7 @@ public sealed record Conversation
     public DateTimeOffset LastTime { get; init; }
     public string LastPreview { get; init; } = "";
     public bool LastFromMe { get; init; }
+    public int MessageCount { get; init; }
     public int Unread { get; init; }
     public bool Pinned { get; init; }
     public int? PinOrder { get; init; }
@@ -67,11 +69,18 @@ public static class ConversationList
                 Aliases = c.Aliases,
                 Title = TitleFor(c, group, participants),
                 IsGroup = isGroup,
+                // The bridge resolves last_name and DM pin_name through Contacts. A group title
+                // can be typed by anyone; only a resolved sender or participant identifies a contact.
+                IsKnownContact = !string.IsNullOrWhiteSpace(c.LastName) || (isGroup
+                    ? group?.Participants.Any(h => group.ParticipantNames.TryGetValue(h, out var name)
+                        && !string.IsNullOrWhiteSpace(name) && !string.Equals(name, h, StringComparison.OrdinalIgnoreCase)) == true
+                    : !string.IsNullOrWhiteSpace(c.PinName) || c.SavedContactName is not null),
                 GroupGuid = group?.Guid ?? "",
                 Participants = participants,
                 Service = c.Service,
                 LastTime = BlipTime.Parse(c.Last),
                 LastPreview = Preview(c),
+                MessageCount = c.Messages,
                 LastFromMe = c.LastFromMe,
                 Unread = c.Aliases.Prepend(c.Id).Select(id => unread.GetValueOrDefault(id)).Max(),
                 Pinned = c.Pinned,
@@ -88,6 +97,8 @@ public static class ConversationList
 
     public static string TitleFor(ChatInfo c, GroupInfo? group, IReadOnlyList<GroupParticipant> participants)
     {
+        if (!ChatIds.IsGroupChat(c.Id) && c.SavedContactName is { } saved)
+            return saved.Length > 0 ? saved : ChatIds.Pretty(c.Id);
         if (!string.IsNullOrWhiteSpace(c.Name)) return c.Name!;
         if (group is { Name.Length: > 0 }) return group.Name;
         if (ChatIds.IsGroupChat(c.Id))

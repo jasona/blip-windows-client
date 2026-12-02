@@ -125,7 +125,7 @@ public partial class App : Application
     private async Task RestartSessionAsync()
     {
         var old = _session;
-        _vm?.SaveSnapshot();
+        if (_vm is not null) await _vm.StopAsync();
         _quitting = true;
         _main?.Close();
         _quitting = false;
@@ -174,8 +174,9 @@ public partial class App : Application
 
     private async Task QuitAsync()
     {
-        _vm?.SaveSnapshot();
+        if (_quitting) return;
         _quitting = true;
+        if (_vm is not null) await _vm.StopAsync();
         _main?.Close();
         if (Tray is { } t) t.IsVisible = false;
         if (_session is not null) await _session.DisposeAsync();

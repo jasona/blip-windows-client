@@ -21,6 +21,8 @@ public sealed record ChatInfo
     public bool LastFromMe { get; init; }
     public string LastHandle { get; init; } = "";
     public string? LastName { get; init; }
+    /// <summary>Client-side contact match retained in encrypted snapshots. Empty means several incompatible names.</summary>
+    public string? SavedContactName { get; init; }
     public LastAttachment? LastAttachment { get; init; }
     public bool Pinned { get; init; }
     public int? PinOrder { get; init; }
