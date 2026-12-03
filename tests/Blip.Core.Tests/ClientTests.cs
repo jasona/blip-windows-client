@@ -143,6 +143,68 @@ public class ClientTests
     }
 
     [Fact]
+    public async Task Locked_screen_explains_the_bridge_requirement_without_changing_lock_settings_or_retrying()
+    {
+        var (client, transport) = Make();
+        transport.Respond = _ => new(BridgeExit.NoPerm, [],
+            "imsg-react: the Mac's screen is locked, so System Events can reach no window; unlock it, or set the screen saver to Never");
+        var result = await client.ReactAsync(new Message { Guid = "target" }, TapbackKind.Like, false);
+        Assert.False(result.Ok);
+        Assert.True(result.Online);
+        Assert.True(result.MacLocked);
+        Assert.Equal("The bridge Mac is locked. Sending a Tapback requires an unlocked Messages window on that Mac.", result.Error);
+        Assert.Single(transport.Calls);
+    }
+
+    [Theory]
+    [InlineData(BridgeExit.TempFail)]
+    [InlineData(BridgeExit.NoPerm)]
+    public async Task Locked_screen_is_normalized_for_read_mark_all_and_reply(int exitCode)
+    {
+        var (client, transport) = Make(new BridgeConfig { Replies = true });
+        transport.Respond = _ => new(exitCode, [],
+            "imsg-read: the Mac's screen is locked, so System Events can reach no window; unlock it, or set System Settings → Lock Screen → Start Screen Saver when inactive to Never (README, Keeping the Mac awake)");
+
+        var read = await client.MarkReadAsync("+15550100011", "2026-01-01T00:00:00Z");
+        Assert.False(read.Ok);
+        Assert.True(read.Online);
+        Assert.True(read.MacLocked);
+        Assert.Equal("The bridge Mac is locked. Reads are saved here until the Mac is unlocked.", read.Error);
+
+        var all = await client.MarkAllReadAsync();
+        Assert.False(all.Ok);
+        Assert.True(all.Online);
+        Assert.True(all.MacLocked);
+        Assert.Equal("The bridge Mac is locked. Reads are saved here until the Mac is unlocked.", all.Error);
+
+        var reply = await client.ReplyAsync(new Message { Guid = "guid-1" }, "hi");
+        Assert.False(reply.Ok);
+        Assert.True(reply.Online);
+        Assert.True(reply.MacLocked);
+        Assert.Equal("The bridge Mac is locked. Sending a threaded reply requires an unlocked Messages window on that Mac.", reply.Error);
+    }
+
+    [Fact]
+    public async Task Reactions_distinguish_a_picker_failure_from_a_connection_failure()
+    {
+        var (client, transport) = Make();
+        var target = new Message { Guid = "target" };
+        const string reason = "Messages did not open its tapback picker";
+        transport.Respond = _ => new(BridgeExit.Unavailable, """{"ok":false,"code":"no-picker"}"""u8.ToArray(), reason);
+        var refused = await client.ReactAsync(target, TapbackKind.Like, false);
+        Assert.False(refused.Ok);
+        Assert.True(refused.Online);
+        Assert.Equal(reason, refused.Error);
+
+        transport.Respond = _ => throw new BridgeOfflineException("connection lost");
+        var offline = await client.ReactAsync(target, TapbackKind.Like, false);
+        Assert.False(offline.Ok);
+        Assert.False(offline.Online);
+        Assert.Equal("connection lost", offline.Error);
+        Assert.Equal(2, transport.Calls.Count);
+    }
+
+    [Fact]
     public async Task Custom_reactions_probe_once_and_send_the_cluster_and_name_on_stdin()
     {
         var (client, transport) = Make(new BridgeConfig { Tapbacks = true });
