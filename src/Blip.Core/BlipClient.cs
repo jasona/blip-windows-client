@@ -7,10 +7,10 @@ using Blip.Core.Transport;
 
 namespace Blip.Core;
 
-public sealed record ActionResult(bool Ok, bool Online, string Error)
+public sealed record ActionResult(bool Ok, bool Online, string Error, bool MacLocked = false)
 {
     public static readonly ActionResult Success = new(true, true, "");
-    public static ActionResult Fail(string error, bool online = true) => new(false, online, error);
+    public static ActionResult Fail(string error, bool online = true, bool macLocked = false) => new(false, online, error, macLocked);
 }
 
 public enum TapbackKind { Love, Like, Dislike, Laugh, Emphasize, Question }
@@ -208,8 +208,11 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
         if (string.IsNullOrEmpty(to.Guid)) return ActionResult.Fail("this message has no GUID");
         text = text.Trim();
         if (text.Length == 0) return ActionResult.Fail("reply is empty");
-        return Outcome(await RunAsync(BridgeTool.ImsgReply, ["--guid", to.Guid, "--yes", "--text-stdin"],
-            Encoding.UTF8.GetBytes(text), TimeSpan.FromSeconds(90), ct).ConfigureAwait(false));
+        var r = await RunAsync(BridgeTool.ImsgReply, ["--guid", to.Guid, "--yes", "--text-stdin"],
+            Encoding.UTF8.GetBytes(text), TimeSpan.FromSeconds(90), ct).ConfigureAwait(false);
+        if (!r.Ok && IsScreenLocked(r.Reason))
+            return ActionResult.Fail("The bridge Mac is locked. Sending a threaded reply requires an unlocked Messages window on that Mac.", macLocked: true);
+        return Outcome(r);
     }
 
     /// <summary>Add or remove a classic tapback when reactions are enabled.</summary>
@@ -220,7 +223,7 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
         var args = new List<string> { "--guid", to.Guid, kind.ToString().ToLowerInvariant() };
         if (remove) args.Add("--remove");
         args.Add("--yes");
-        return Outcome(await RunAsync(BridgeTool.ImsgReact, args, default, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false));
+        return await RunReactionAsync(args, default, ct).ConfigureAwait(false);
     }
 
     public async Task<ActionResult> CheckCustomReactionsAsync(CancellationToken ct = default)
@@ -242,7 +245,26 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
         if (remove) args.Add("--remove");
         args.Add("--yes");
         var json = JsonSerializer.SerializeToUtf8Bytes(new ReactEmoji(emoji, name), ServeJson.Default.ReactEmoji);
-        return Outcome(await RunAsync(BridgeTool.ImsgReact, args, json, TimeSpan.FromSeconds(90), ct).ConfigureAwait(false));
+        return await RunReactionAsync(args, json, ct).ConfigureAwait(false);
+    }
+
+    private async Task<ActionResult> RunReactionAsync(List<string> args, ReadOnlyMemory<byte> stdin, CancellationToken ct)
+    {
+        try
+        {
+            // The bridge may wait for Messages' UI lock, find the bubble, then wait for its database confirmation.
+            var result = await transport.RunAsync(BridgeTool.ImsgReact, args, stdin, TimeSpan.FromMinutes(4), ct).ConfigureAwait(false);
+            if (result.Ok) return ActionResult.Success;
+            // imsg-react also uses exit 69 when Messages cannot open its picker on a reachable Mac.
+            var reason = result.Reason;
+            if (IsScreenLocked(reason))
+                return ActionResult.Fail("The bridge Mac is locked. Sending a Tapback requires an unlocked Messages window on that Mac.", macLocked: true);
+            return ActionResult.Fail(reason);
+        }
+        catch (BridgeException e)
+        {
+            return ActionResult.Fail(e.Message, online: e is not BridgeOfflineException);
+        }
     }
 
     /// <summary>
@@ -255,12 +277,12 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
         RequireValidChat(chat);
         var args = new List<string> { "--chat", chat };
         if (!string.IsNullOrEmpty(through)) args.AddRange(["--through", through]);
-        return Outcome(await RunAsync(BridgeTool.ImsgRead, args, default, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false));
+        return ReadOutcome(await RunAsync(BridgeTool.ImsgRead, args, default, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false));
     }
 
     /// <summary>Mark everything read. Leaves the Mac alone: no window raised, no selection change.</summary>
     public async Task<ActionResult> MarkAllReadAsync(CancellationToken ct = default) =>
-        Outcome(await RunAsync(BridgeTool.ImsgRead, ["--all"], default, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false));
+        ReadOutcome(await RunAsync(BridgeTool.ImsgRead, ["--all"], default, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false));
 
     // ------------------------------------------------------------ binary fetches
 
@@ -338,6 +360,14 @@ public sealed class BlipClient(IBridgeTransport transport, BridgeConfig config)
             return ActionResult.Fail("The Mac denied Automation access (-1743). Enable Messages under System Settings → Privacy & Security → Automation → sshd-keygen-wrapper.");
         return r.Status == BridgeExit.NoPerm ? ActionResult.Fail(reason) : Outcome(r);
     }
+
+    private static bool IsScreenLocked(string reason) =>
+        reason.Contains("the Mac's screen is locked", StringComparison.OrdinalIgnoreCase);
+
+    private static ActionResult ReadOutcome(BridgeResult r) =>
+        !r.Ok && IsScreenLocked(r.Reason)
+            ? ActionResult.Fail("The bridge Mac is locked. Reads are saved here until the Mac is unlocked.", macLocked: true)
+            : Outcome(r);
 
     private static ActionResult Outcome(BridgeResult r) => r.Status switch
     {

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -18,6 +19,60 @@ namespace Blip.Ui.Tests;
 
 public class EmojiPickerTests
 {
+    [AvaloniaFact]
+    public async Task Classic_menu_command_follows_the_message_across_refreshes_and_keeps_bridge_errors_visible()
+    {
+        var message = new Message { Id = 1, Guid = "target", Text = "Launch day" };
+        var chats = JsonSerializer.SerializeToUtf8Bytes(
+            [new ChatInfo { Id = "+15550100011", LastName = "Pat", Last = "2026-12-01T00:00:00Z" }], BlipJson.Default.ListChatInfo);
+        var gate = new TaskCompletionSource<BridgeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transport = new FakeTransport
+        {
+            Respond = call => new(0, call.Args.Contains("thread")
+                ? JsonSerializer.SerializeToUtf8Bytes([message], BlipJson.Default.ListMessage)
+                : call.Args.Contains("chats") ? chats
+                : call.Args.Contains("groups") ? "[]"u8.ToArray()
+                : call.Args.Contains("read-state") ? """{"chats":[]}"""u8.ToArray() : """{"gui":true}"""u8.ToArray(), ""),
+            RespondToRunAsync = (_, _) => gate.Task,
+        };
+        await using var session = new BlipSession(new BridgeConfig { Tapbacks = true, PushRead = false }, transport);
+        var vm = new MainViewModel(session);
+        try
+        {
+            await vm.ReloadAsync();
+            vm.Selected = Assert.Single(vm.Conversations);
+            var menuTarget = Assert.Single(vm.Messages);
+            var other = new Tapback { Emoji = "❤️" };
+            message = message with { Tapbacks = [other] };
+            await vm.ReloadAsync();
+            var current = Assert.Single(vm.Messages);
+            Assert.NotSame(menuTarget, current);
+            var send = menuTarget.ReactCommand.ExecuteAsync("like");
+            Assert.Equal("Sending reaction…", current.ReactionStatus);
+            await vm.ReactToAsync(current, "like");
+            Assert.Single(transport.Calls, call => call.Tool == BridgeTool.ImsgReact);
+
+            message = message with { Text = "Edited while sending" };
+            await vm.ReloadAsync();
+            Assert.Equal("Sending reaction…", Assert.Single(vm.Messages).ReactionStatus);
+            message = message with { Tapbacks = [other, new Tapback { Emoji = "👍", FromMe = true, Kind = "like" }] };
+            gate.SetResult(new(0, [], ""));
+            await send;
+            current = Assert.Single(vm.Messages);
+            Assert.Equal("❤️ 👍", current.Tapbacks);
+            Assert.Empty(current.ReactionStatus);
+            Assert.Equal("like", current.Model.Tapbacks![1].Kind); // reconciled from a fresh bridge read
+
+            transport.RespondToRunAsync = (_, _) => Task.FromResult(new BridgeResult(69, [], "Messages did not open its tapback picker"));
+            await vm.ReactToAsync(menuTarget, "like");
+            Assert.Equal(new[] { "--guid", "target", "like", "--remove", "--yes" }, transport.Calls.Last(c => c.Tool == BridgeTool.ImsgReact).Args);
+            await vm.ReloadAsync();
+            Assert.Contains("Messages did not open its tapback picker", vm.Banner);
+            Assert.Equal("❤️ 👍", Assert.Single(vm.Messages).Tapbacks);
+        }
+        finally { await vm.StopAsync(); }
+    }
+
     [AvaloniaFact]
     public async Task Composer_and_reaction_picker_keep_the_draft_and_target_separate()
     {
@@ -77,10 +132,20 @@ public class EmojiPickerTests
             Assert.True(menu.IsOpen);
             var react = menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "React with emoji"));
             Assert.True(react.IsVisible);
+            Point Center(Control c) => c.TranslatePoint(new(c.Bounds.Width / 2, c.Bounds.Height / 2), w)!.Value;
+            void Click(Control c)
+            {
+                var center = Center(c);
+                w.MouseMove(center);
+                w.MouseDown(center, MouseButton.Left);
+                w.MouseUp(center, MouseButton.Left);
+                Shots.Pump();
+            }
+            w.MouseMove(Center(react));
+            await Shots.Settle(() => react.IsSubMenuOpen, 2000);
+            Assert.True(react.IsSubMenuOpen);
             var more = react.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Choose emoji…"));
-            more.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            menu.Close();
-            Shots.Pump();
+            Click(more);
             picker = CurrentPicker();
             static IEnumerable<string> Choices(EmojiPicker p) =>
                 p.FindControl<ListBox>("Results")!.Items.Cast<EmojiChoice[]>().SelectMany(row => row).Select(e => e.Glyph);
@@ -90,14 +155,23 @@ public class EmojiPickerTests
             search.Text = "rocket";
             Shots.Pump();
             var rocket = picker.GetVisualDescendants().OfType<Button>().First(b => b.DataContext is EmojiChoice { Glyph: "🚀" });
-            rocket.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Click(rocket);
             var reaction = Assert.Single(transport.Calls, c => c.Args.Contains("--yes"));
             Assert.Equal(new[] { "--guid", "target", "--emoji-stdin", "--remove", "--yes" }, reaction.Args);
             Assert.Equal("On 🚀 way!", vm.ComposerText);
 
             await vm.ReactWithEmojiAsync(m, "👩🏽‍💻", "woman technologist: medium skin tone");
-            await vm.ReactToAsync(m, "like");
-            await vm.ReactWithEmojiAsync(m, "🚀", "rocket"); // removing a reaction leaves its position alone
+            var pointAgain = Center(column);
+            w.MouseDown(pointAgain, MouseButton.Right);
+            w.MouseUp(pointAgain, MouseButton.Right);
+            Shots.Pump();
+            w.MouseMove(Center(react));
+            await Shots.Settle(() => react.IsSubMenuOpen, 2000);
+            Click(react.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "👍 Like")));
+            Assert.Single(transport.Calls, c => c.Args.SequenceEqual(new[] { "--guid", "target", "like", "--yes" }));
+            Assert.Equal("👍", m.Tapbacks);
+            await vm.ReactWithEmojiAsync(m, "👍", "thumbs up"); // removing a reaction leaves its position alone
+            Assert.False(m.HasTapbacks);
             transport.Respond = _ => new(75, [], "unavailable");
             await vm.ReactWithEmojiAsync(m, "🍕", "pizza");
             composer.Focus();

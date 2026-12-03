@@ -11,12 +11,13 @@ public enum BubbleKind { Theirs, MineBlue, MineGreen }
 /// <summary>One bubble. Built from a bridge message, or optimistic while a send is in flight.</summary>
 public sealed partial class MessageViewModel : ObservableObject
 {
-    public Message Model { get; }
+    public Message Model { get; private set; }
     public string Key { get; }
 
     [ObservableProperty] private bool _pending;
     [ObservableProperty] private string _failure = "";
     [ObservableProperty] private string _receipt = "";
+    [ObservableProperty] private string _reactionStatus = "";
     [ObservableProperty] private bool _showSender;
     [ObservableProperty] private string _dayHeader = "";
     /// <summary>First and last bubble of a run from one sender: spacing, sender name, tail and avatar.</summary>
@@ -108,6 +109,16 @@ public sealed partial class MessageViewModel : ObservableObject
         : "";
     public bool HasTapbacks => Tapbacks.Length > 0;
     public bool HasAttachmentTapbacks => HasTapbacks && HasAttachments && !HasBubble;
+
+    internal void SetOwnReaction(string? glyph)
+    {
+        var tapbacks = Model.Tapbacks?.Where(t => !t.FromMe).ToList() ?? [];
+        if (glyph is not null) tapbacks.Add(new Tapback { FromMe = true, Emoji = glyph });
+        Model = Model with { Tapbacks = tapbacks };
+        OnPropertyChanged(nameof(Tapbacks));
+        OnPropertyChanged(nameof(HasTapbacks));
+        OnPropertyChanged(nameof(HasAttachmentTapbacks));
+    }
 
     public string ReplyQuote => Model.ReplyTo is { } r
         ? (r.FromMe ? "You: " : "") + (r.Text.Length > 0 ? r.Text.Replace("￼", "").Trim() : r.Attachment?.Name ?? "attachment")

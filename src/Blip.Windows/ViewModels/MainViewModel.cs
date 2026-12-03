@@ -21,7 +21,16 @@ public sealed partial class MainViewModel : ObservableObject
     private const int PreviewsPerThread = 4;
     private const int ViewerPhotosPerThread = 2;
     private const int DisplayPage = 32;
+    private const string ReadSyncBannerPrefix = "Couldn't mark this conversation read on the Mac. ";
+    private const string MacLockedReadBanner =
+        "Your Mac is locked, so reads are saved here only. Read syncing will resume once your Mac is unlocked.";
+    private const string MarkAllLockedBanner =
+        "Marked read here. Your Mac is locked, so reads won't sync to your Mac or iPhone until it's unlocked.";
+    private static readonly TimeSpan LockedReadProbeCooldown = TimeSpan.FromSeconds(90);
     private long _generation;
+    private long? _threadGeneration;
+    private DateTimeOffset? _macLockedRetryAfter;
+    private bool _macLockedNoticeShown;
     private int _displayCount = DisplayPage;
     private int _readLimit = ThreadLimit;
     private CancellationTokenSource? _threadRequest;
@@ -42,6 +51,7 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _firstLoad = true;
     private int _reloadQueued;
     private IReadOnlyList<Message> _threadModels = [];
+    private readonly Dictionary<string, string> _pendingReactions = new(StringComparer.Ordinal);
 
     // Last data the Mac returned, kept so a conversation opens instantly and so it can be snapshotted.
     private readonly object _dataLock = new();
@@ -82,6 +92,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>The window tells us whether a toast is needed (not focused, or another conversation open).</summary>
     public Func<bool> IsWindowActive { get; set; } = () => true;
     internal Func<bool> IsThreadEndVisible { get; set; } = () => true;
+    internal Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
     /// <summary>Set by the window: the clipboard belongs to the top-level.</summary>
     public Func<string, Task>? SetClipboard { get; set; }
     /// <summary>Raised after the open thread changed, so the view can keep the scroll at the bottom.</summary>
@@ -286,7 +297,7 @@ public sealed partial class MainViewModel : ObservableObject
                 {
                     var rows = await preload.Read;
                     if (ct.IsCancellationRequested || generation != Interlocked.Read(ref _generation)) return;
-                    RememberThread(chat, rows, generation);
+                    if (ReferenceEquals(_preload, preload)) RememberThread(chat, rows, generation);
                     photos.AddRange(RecentPhotos(rows));
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
@@ -407,7 +418,11 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnStatus(BridgeStatus s, string detail)
     {
-        if (s == BridgeStatus.Online && Status != s && _readSync.IsCompleted) _lastReadAttempt = null;
+        if (s == BridgeStatus.Online && Status != s)
+        {
+            _macLockedRetryAfter = null;
+            if (_readSync.IsCompleted) _lastReadAttempt = null;
+        }
         Status = s;
         StatusText = s switch
         {
@@ -488,8 +503,11 @@ public sealed partial class MainViewModel : ObservableObject
         try
         {
             var s = await _session.Client.SessionAsync();
-            var text = s.Gui == false ? "Nobody is logged in at the Mac's screen: reading works, sending will fail until someone logs in." : "";
-            await Ui.InvokeAsync(() => { if (!Banner.StartsWith("the Mac's host key")) Banner = text; });
+            const string signedOut = "Nobody is logged in at the Mac's screen: reading works, sending will fail until someone logs in.";
+            await Ui.InvokeAsync(() =>
+            {
+                if (Banner.Length == 0 || Banner == signedOut) Banner = s.Gui == false ? signedOut : "";
+            });
         }
         catch { /* advisory only */ }
     }
@@ -609,7 +627,9 @@ public sealed partial class MainViewModel : ObservableObject
     partial void OnSelectedChanged(ConversationViewModel? value)
     {
         _threadModels = [];
+        _threadGeneration = null;
         _lastReadAttempt = null;
+        ClearPerChatReadBanner();
         SetViewerPreload([]);
         _threadRequest?.Cancel();
         _threadRequest = null;
@@ -635,6 +655,7 @@ public sealed partial class MainViewModel : ObservableObject
         var cached = TouchCachedThread(value.Id);
         if (cached is not null)
         {
+            _threadGeneration = cached.Generation;
             ApplyThread(value, cached.Rows);
             if (cached.Generation == Interlocked.Read(ref _generation))
             {
@@ -660,12 +681,12 @@ public sealed partial class MainViewModel : ObservableObject
     private bool CanReadMore(ConversationViewModel conv) =>
         conv.Model.MessageCount > _readLimit || (conv.Model.MessageCount == 0 && _threadModels.Count >= _readLimit);
 
-    private async Task LoadThreadAsync(ConversationViewModel conv, bool quiet, int? limit = null)
+    private async Task LoadThreadAsync(ConversationViewModel conv, bool quiet, int? limit = null, bool force = false)
     {
         if (_stopped) return;
         int requestedLimit = limit ?? (_threadRequest is null ? _readLimit : _requested.Limit);
         var request = (Generation: Interlocked.Read(ref _generation), Limit: requestedLimit);
-        if (_threadRequest is not null && _requested == request) return;
+        if (!force && _threadRequest is not null && _requested == request) return;
         _threadRequest?.Cancel();
         using var cts = new CancellationTokenSource();
         _threadRequest = cts;
@@ -692,6 +713,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (cts.IsCancellationRequested || Selected != conv) return;
             _readLimit = request.Limit;
             RememberThread(model, msgs, request.Generation);
+            _threadGeneration = request.Generation;
             ApplyThread(conv, msgs);
             ObserveVisibleThread();
         }
@@ -721,9 +743,11 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var m in msgs.TakeLast(_displayCount))
         {
             var key = m.Guid is { Length: > 0 } g ? g : m.Id.ToString();
-            next.Add(existing.TryGetValue(key, out var vm) && vm.SameAs(m)
+            var row = existing.TryGetValue(key, out var vm) && vm.SameAs(m)
                 ? vm
-                : new MessageViewModel(m, _session, conv.Model.IsGroup) { Owner = this });
+                : new MessageViewModel(m, _session, conv.Model.IsGroup) { Owner = this };
+            row.ReactionStatus = _pendingReactions.GetValueOrDefault(key, "");
+            next.Add(row);
         }
         // An optimistic bubble disappears once the Mac lists a sent message with its text.
         foreach (var p in pending)
@@ -804,6 +828,7 @@ public sealed partial class MainViewModel : ObservableObject
     private static string SenderKey(MessageViewModel m) => m.IsMine ? "\u0001me" : m.Model.Handle ?? m.Sender;
 
     private bool ReadingThread => !_stopped && !IsReadOnlyFolder && !IsViewing && _threadModels.Count != 0
+        && _threadGeneration == Interlocked.Read(ref _generation)
         && IsWindowActive() && IsThreadEndVisible();
 
     internal void ObserveVisibleThread()
@@ -815,7 +840,42 @@ public sealed partial class MainViewModel : ObservableObject
             conv.LocallySeen = true;
             OnPropertyChanged(nameof(UnreadTotal));
         }
-        if (_session.Config.PushRead && _readSync.IsCompleted) _readSync = SyncVisibleReadsAsync();
+        if (_session.Config.PushRead && !IsReadSyncPaused && _readSync.IsCompleted) _readSync = SyncVisibleReadsAsync();
+    }
+
+    private Message? LatestVisibleInbound() => _threadModels.TakeLast(_displayCount).LastOrDefault(m => !m.FromMe);
+
+    private static bool IsNewerInbound(string? error) =>
+        error?.Contains("newer inbound arrived", StringComparison.OrdinalIgnoreCase) == true;
+
+    private bool IsReadSyncPaused => _macLockedRetryAfter is { } until && UtcNow() < until;
+
+    private void ClearPerChatReadBanner()
+    {
+        if (Banner.StartsWith(ReadSyncBannerPrefix, StringComparison.Ordinal)) Banner = "";
+    }
+
+    private void ClearMacLocked()
+    {
+        _macLockedRetryAfter = null;
+        _macLockedNoticeShown = false;
+        if (Banner is MacLockedReadBanner or MarkAllLockedBanner) Banner = "";
+    }
+
+    private void NoteMacLocked(string? explicitBanner = null)
+    {
+        _macLockedRetryAfter = UtcNow() + LockedReadProbeCooldown;
+        if (_stopped) return;
+        if (explicitBanner is not null)
+        {
+            _macLockedNoticeShown = true;
+            Banner = explicitBanner;
+        }
+        else if (!_macLockedNoticeShown)
+        {
+            _macLockedNoticeShown = true;
+            Banner = MacLockedReadBanner;
+        }
     }
 
     private async Task SyncVisibleReadsAsync()
@@ -824,17 +884,40 @@ public sealed partial class MainViewModel : ObservableObject
         // is on screen before following up if another message arrives during a slow Mac read.
         try
         {
-            while (Selected is { } conv && ReadingThread)
+            while (Selected is { } conv && ReadingThread && !IsReadSyncPaused)
             {
-                var inbound = _threadModels.TakeLast(_displayCount).LastOrDefault(m => !m.FromMe);
+                var inbound = LatestVisibleInbound();
                 if (inbound is null || inbound.Time == DateTimeOffset.MinValue) return;
                 if (conv.Model.Unread == 0 && inbound.Read != false) { _lastReadAttempt = null; return; }
                 var stamp = (conv.Id, inbound.Id, inbound.Ts);
                 if (_lastReadAttempt == stamp) return;
                 _lastReadAttempt = stamp;
                 var result = await _session.Client.MarkReadAsync(conv.Id, inbound.Ts, _readLifetime.Token);
-                if (!result.Ok && !_stopped && Selected == conv)
-                    Banner = $"Couldn’t mark this conversation read on the Mac. {result.Error}";
+                if (result.Ok)
+                {
+                    ClearMacLocked();
+                    if (!_stopped && Selected == conv) ClearPerChatReadBanner();
+                    continue;
+                }
+                if (result.MacLocked)
+                {
+                    _lastReadAttempt = null;
+                    NoteMacLocked();
+                    return;
+                }
+                if (IsNewerInbound(result.Error))
+                {
+                    if (!_stopped && Selected == conv)
+                    {
+                        var current = LatestVisibleInbound();
+                        if (current is null || (conv.Id, current.Id, current.Ts) == stamp)
+                            await ReloadAsync().WaitAsync(_readLifetime.Token);
+                    }
+                    continue;
+                }
+                ClearMacLocked();
+                if (!_stopped && Selected == conv)
+                    Banner = ReadSyncBannerPrefix + result.Error;
             }
         }
         catch (OperationCanceledException) when (_readLifetime.IsCancellationRequested) { }
@@ -845,6 +928,7 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private Task RefreshAsync()
     {
+        _macLockedRetryAfter = null;
         if (_readSync.IsCompleted) _lastReadAttempt = null;
         return ReloadAsync();
     }
@@ -855,7 +939,13 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var c in Conversations) { _marks.MarkSeen(c.Id, c.Model.LastTime); c.LocallySeen = true; }
         OnPropertyChanged(nameof(UnreadTotal));
         var r = await _session.Client.MarkAllReadAsync();
-        if (!r.Ok) Banner = MarkAllBanner(r.Error);
+        if (r.Ok)
+        {
+            ClearMacLocked();
+            ClearPerChatReadBanner();
+        }
+        else if (r.MacLocked) NoteMacLocked(MarkAllLockedBanner);
+        else Banner = MarkAllBanner(r.Error);
     }
 
     /// <summary>imsg-read exits 75 unless chat.db verifies zero unread. The common partial case reads
@@ -922,6 +1012,7 @@ public sealed partial class MainViewModel : ObservableObject
             var r = reply is not null && RepliesEnabled
                 ? await _session.Client.ReplyAsync(reply.Model, text)
                 : await _session.Client.SendTextAsync(conv.Model, text, service);
+            if (reply is not null && RepliesEnabled && r.Ok) ClearMacLocked();
             Settle(bubble, r);
         }
         _ = ReloadAsync();
@@ -974,29 +1065,62 @@ public sealed partial class MainViewModel : ObservableObject
         if (SetClipboard is { } set) _ = set(m.Text).ContinueWith(_ => { }, TaskScheduler.Default);
     }
 
-    public async Task ReactToAsync(MessageViewModel m, string kind)
+    public Task ReactToAsync(MessageViewModel target, string kind)
     {
-        if (!m.TapbacksEnabled || !Messages.Contains(m) || !Enum.TryParse<TapbackKind>(kind, true, out var k)
-            || !ClassicReactions.TryGetValue(k, out var glyph)) return;
-        var mine = HasOwnReaction(m, glyph);
-        var r = await _session.Client.ReactAsync(m.Model, k, remove: mine);
-        if (!r.Ok) Banner = "Tapback failed: " + r.Error;
-        else if (!mine) ReactionAdded?.Invoke(glyph);
+        return Enum.TryParse<TapbackKind>(kind, true, out var classic) && ClassicReactions.TryGetValue(classic, out var glyph)
+            ? ChangeReactionAsync(target, glyph, (m, remove) => _session.Client.ReactAsync(m, classic, remove))
+            : Task.CompletedTask;
     }
 
     internal Task<ActionResult> CheckCustomReactionsAsync() => _session.Client.CheckCustomReactionsAsync();
 
-    internal async Task ReactWithEmojiAsync(MessageViewModel target, string glyph, string name)
+    internal Task ReactWithEmojiAsync(MessageViewModel target, string glyph, string name)
     {
-        // A watch refresh may have replaced the bubble while the picker was open.
-        var m = Messages.FirstOrDefault(row => row.Model.Guid == target.Model.Guid);
-        if (m?.TapbacksEnabled != true) return;
         foreach (var (kind, classic) in ClassicReactions)
-            if (classic == glyph) { await ReactToAsync(m, kind.ToString()); return; }
-        var remove = HasOwnReaction(m, glyph);
-        var result = await _session.Client.ReactWithEmojiAsync(m.Model, glyph, name, remove);
-        if (!result.Ok) Banner = "Tapback failed: " + result.Error;
-        else if (!remove) ReactionAdded?.Invoke(glyph);
+            if (classic == glyph) return ReactToAsync(target, kind.ToString());
+        return ChangeReactionAsync(target, glyph, (m, remove) => _session.Client.ReactWithEmojiAsync(m, glyph, name, remove));
+    }
+
+    private async Task ChangeReactionAsync(MessageViewModel target, string glyph, Func<Message, bool, Task<ActionResult>> send)
+    {
+        if (_stopped || Selected is not { } chat || target.Model.Guid is not { Length: > 0 } guid) return;
+        // The menu can outlive the bubble that opened it during a watch refresh.
+        var row = Messages.FirstOrDefault(m => m.Model.Guid == guid);
+        if (row?.TapbacksEnabled != true)
+        {
+            Banner = "This message is no longer available for reactions.";
+            return;
+        }
+        var remove = HasOwnReaction(row, glyph);
+        var status = remove ? "Removing reaction…" : "Sending reaction…";
+        if (!_pendingReactions.TryAdd(guid, status)) return;
+        row.ReactionStatus = status;
+        try
+        {
+            var result = await send(row.Model, remove);
+            if (_stopped) return;
+            if (!result.Ok) { Banner = "Tapback failed: " + result.Error; return; }
+            ClearMacLocked();
+
+            if (!remove) ReactionAdded?.Invoke(glyph);
+            if (_preload?.Chat == chat.Id) _preload = null;
+            lock (_dataLock) _threadCache.RemoveAll(c => c.Chat == chat.Id);
+            if (Selected?.Id != chat.Id) return;
+            if (Messages.FirstOrDefault(m => m.Model.Guid == guid) is { } current)
+            {
+                current.SetOwnReaction(remove ? null : glyph);
+                _threadModels = _threadModels.Select(m => m.Guid == guid ? current.Model : m).ToArray();
+                RememberThread(Selected.Model, _threadModels, Interlocked.Read(ref _generation));
+            }
+            if (Selected.Model.LastTime != DateTimeOffset.MinValue)
+                await LoadThreadAsync(Selected, quiet: true, force: true);
+        }
+        finally
+        {
+            _pendingReactions.Remove(guid);
+            row.ReactionStatus = "";
+            if (Messages.FirstOrDefault(m => m.Model.Guid == guid) is { } current) current.ReactionStatus = "";
+        }
     }
 
     private static bool HasOwnReaction(MessageViewModel message, string glyph) =>
