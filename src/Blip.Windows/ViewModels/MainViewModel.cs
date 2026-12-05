@@ -52,6 +52,8 @@ public sealed partial class MainViewModel : ObservableObject
     private int _reloadQueued;
     private IReadOnlyList<Message> _threadModels = [];
     private readonly Dictionary<string, string> _pendingReactions = new(StringComparer.Ordinal);
+    private readonly List<(string ChatId, MessageViewModel Bubble)> _pendingSends = [];
+    private int _sendingAttachments;
 
     // Last data the Mac returned, kept so a conversation opens instantly and so it can be snapshotted.
     private readonly object _dataLock = new();
@@ -85,7 +87,9 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _banner = "";
     [ObservableProperty] private string _sendService = "iMessage";
     [ObservableProperty] private MessageViewModel? _replyTarget;
-    [ObservableProperty] private bool _isLoadingThread;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowThreadProgress))]
+    private bool _isLoadingThread;
     [ObservableProperty] private bool _hasEarlier;
     [ObservableProperty] private string _newRecipient = "";
 
@@ -102,6 +106,8 @@ public sealed partial class MainViewModel : ObservableObject
     public bool TapbacksEnabled => !IsReadOnlyFolder && _session.Config.Tapbacks;
     public bool RepliesEnabled => !IsReadOnlyFolder && _session.Config.Replies;
     public int UnreadTotal => Conversations.Count(c => c.IsUnread);
+    public bool IsSendingAttachments => _sendingAttachments > 0;
+    public bool ShowThreadProgress => IsLoadingThread || IsSendingAttachments;
     public bool HasBanner => Banner.Length > 0;
     public bool HasReplyTarget => ReplyTarget is not null;
     public bool CanCompose => !IsReadOnlyFolder && Selected?.Model.CanSend == true;
@@ -594,7 +600,7 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void ViewImage(AttachmentViewModel? a)
     {
-        if (a is not { IsImage: true }) return;
+        if (a is not { IsImage: true } || a.IsPending) return;
         if (a.PreviewFailed) { a.OpenCommand.Execute(null); return; }
         Viewing = a;
         _ = a.LoadFullAsync();
@@ -620,8 +626,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     partial void OnSelectedChanging(ConversationViewModel? oldValue, ConversationViewModel? newValue)
     {
-        if (oldValue is not null && (HasDraft || ReplyTarget is not null))
-            _drafts[oldValue.Id] = (ComposerText, PendingFiles.ToArray(), ReplyTarget);
+        if (oldValue is not null)
+        {
+            if (HasDraft || ReplyTarget is not null)
+                _drafts[oldValue.Id] = (ComposerText, PendingFiles.ToArray(), ReplyTarget);
+            _pendingSends.RemoveAll(entry => entry.ChatId == oldValue.Id && !entry.Bubble.Pending && entry.Bubble.HasFailure);
+        }
     }
 
     partial void OnSelectedChanged(ConversationViewModel? value)
@@ -738,7 +748,7 @@ public sealed partial class MainViewModel : ObservableObject
         HasEarlier = msgs.Count > _displayCount || CanReadMore(conv);
         var existing = new Dictionary<string, MessageViewModel>(StringComparer.Ordinal);
         foreach (var m in Messages.Where(m => !m.Key.StartsWith("pending:"))) existing.TryAdd(m.Key, m);
-        var pending = Messages.Where(m => m.Key.StartsWith("pending:")).ToList();
+        var pending = _pendingSends.Where(entry => entry.ChatId == conv.Id).Select(entry => entry.Bubble).ToList();
         var next = new List<MessageViewModel>(Math.Min(msgs.Count, _displayCount) + pending.Count);
         foreach (var m in msgs.TakeLast(_displayCount))
         {
@@ -749,17 +759,57 @@ public sealed partial class MainViewModel : ObservableObject
             row.ReactionStatus = _pendingReactions.GetValueOrDefault(key, "");
             next.Add(row);
         }
-        // An optimistic bubble disappears once the Mac lists a sent message with its text.
+        // Optimistic bubbles stay visible until a matching sent message lands from the Mac.
+        var landedCount = next.Count;
+        var matchedIndices = new HashSet<int>();
         foreach (var p in pending)
         {
-            var landed = msgs.Any(m => m.FromMe && m.Time >= p.Model.Time.AddMinutes(-1) && m.Text.Trim() == p.Model.Text.Trim());
-            if (!landed) next.Add(p);
+            var matchIndex = FindLandedIndex(p, next, landedCount, matchedIndices);
+            if (matchIndex >= 0)
+            {
+                matchedIndices.Add(matchIndex);
+                _pendingSends.RemoveAll(entry => entry.ChatId == conv.Id && ReferenceEquals(entry.Bubble, p));
+                if (p.Attachments.FirstOrDefault()?.Image is { } localPreview
+                    && next[matchIndex].Attachments.FirstOrDefault(a => a.IsImage) is { Image: null } landedPhoto)
+                {
+                    landedPhoto.SeedImage(localPreview);
+                }
+            }
+            else
+                next.Add(p);
         }
         Decorate(next);
         Sync(Messages, next);
         SendService = conv.Model.IsGroup ? "iMessage" : SendServiceSelector.For(msgs.Count > ThreadLimit ? msgs.TakeLast(ThreadLimit).ToList() : msgs, _session.Config.PreferIMessage).Wire();
         ThreadUpdated?.Invoke();
         if (Selected == conv) RefreshViewerPreload();
+    }
+
+    private static int FindLandedIndex(MessageViewModel p, List<MessageViewModel> rows, int landedCount, HashSet<int> used)
+    {
+        for (var i = 0; i < landedCount; i++)
+            if (!used.Contains(i) && MatchesPending(p, rows[i].Model, allowFallback: false)) return i;
+        if (p.PendingAttachmentName is not null && !p.Pending && !p.HasFailure)
+        {
+            for (var i = 0; i < landedCount; i++)
+                if (!used.Contains(i) && MatchesPending(p, rows[i].Model, allowFallback: true)) return i;
+        }
+        return -1;
+    }
+
+    private static bool MatchesPending(MessageViewModel p, Message m, bool allowFallback)
+    {
+        if (!m.FromMe || m.Time < p.Model.Time.AddMinutes(-1)) return false;
+        if (p.PendingAfterId > 0 && m.Id <= p.PendingAfterId) return false;
+        if (p.PendingAttachmentName is { } name)
+        {
+            if (m.Attachments is not { Count: > 0 } atts) return false;
+            if (allowFallback) return true;
+            var stem = Path.GetFileNameWithoutExtension(name);
+            return atts.Any(a => string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase)
+                || (stem.Length > 0 && string.Equals(Path.GetFileNameWithoutExtension(a.Name), stem, StringComparison.OrdinalIgnoreCase)));
+        }
+        return m.Text.Replace("￼", "").Trim() == p.Text;
     }
 
     private void RefreshViewerPreload()
@@ -994,21 +1044,37 @@ public sealed partial class MainViewModel : ObservableObject
         ComposerText = "";
         PendingFiles.Clear();
         ReplyTarget = null;
+        var afterId = _threadModels.Count > 0 ? _threadModels.Max(m => m.Id) : 0;
 
         if (files.Count > 0)
         {
-            // Caption rides with the LAST file, as Messages does.
+            // Show every attachment immediately with a local preview/chip, then upload sequentially.
+            var batch = new List<(string Path, string Caption, MessageViewModel Bubble)>(files.Count);
             for (var i = 0; i < files.Count; i++)
             {
                 var caption = i == files.Count - 1 ? text : "";
-                var bubble = AddPending(conv, caption.Length > 0 ? caption : "📎 " + Path.GetFileName(files[i]), service);
-                var r = await _session.Client.SendFileAsync(conv.Model, files[i], caption, service);
-                Settle(bubble, r);
+                var attachment = AttachmentViewModel.ForLocalFile(files[i], _session);
+                var status = i == 0 ? SendingLabel(attachment) : "Waiting to send…";
+                batch.Add((files[i], caption, AddPending(conv, caption, service, afterId, attachment, status)));
+            }
+            UpdateSendingAttachments(batch.Count);
+            foreach (var (path, caption, bubble) in batch)
+            {
+                bubble.SendStatus = SendingLabel(bubble.Attachments[0]);
+                try
+                {
+                    var r = await _session.Client.SendFileAsync(conv.Model, path, caption, service);
+                    Settle(bubble, r);
+                }
+                finally
+                {
+                    UpdateSendingAttachments(-1);
+                }
             }
         }
         else
         {
-            var bubble = AddPending(conv, text, service);
+            var bubble = AddPending(conv, text, service, afterId);
             var r = reply is not null && RepliesEnabled
                 ? await _session.Client.ReplyAsync(reply.Model, text)
                 : await _session.Client.SendTextAsync(conv.Model, text, service);
@@ -1018,21 +1084,43 @@ public sealed partial class MainViewModel : ObservableObject
         _ = ReloadAsync();
     }
 
-    private MessageViewModel AddPending(ConversationViewModel conv, string text, Core.Logic.SendService service)
+    private static string SendingLabel(AttachmentViewModel a) => a.IsImage ? "Sending photo…" : "Sending file…";
+
+    private void UpdateSendingAttachments(int delta)
+    {
+        _sendingAttachments = Math.Max(0, _sendingAttachments + delta);
+        OnPropertyChanged(nameof(IsSendingAttachments));
+        OnPropertyChanged(nameof(ShowThreadProgress));
+    }
+
+    private MessageViewModel AddPending(ConversationViewModel conv, string text, Core.Logic.SendService service,
+        long afterId, AttachmentViewModel? attachment = null, string sendStatus = "")
     {
         var m = new Message { Ts = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"), FromMe = true, Text = text,
             Chat = conv.Id, Service = service.Wire() };
-        var vm = new MessageViewModel(m, _session, conv.Model.IsGroup, "pending:" + Guid.NewGuid().ToString("N"))
-        { Pending = true, Owner = this };
-        Messages.Add(vm);
-        Decorate(Messages.ToList());
-        ThreadUpdated?.Invoke();
+        var vm = new MessageViewModel(m, _session, conv.Model.IsGroup, "pending:" + Guid.NewGuid().ToString("N"),
+            attachment is null ? null : [attachment])
+        {
+            Pending = true,
+            SendStatus = sendStatus,
+            PendingAfterId = afterId,
+            PendingAttachmentName = attachment?.Name,
+            Owner = this,
+        };
+        _pendingSends.Add((conv.Id, vm));
+        if (Selected == conv)
+        {
+            Messages.Add(vm);
+            Decorate(Messages.ToList());
+            ThreadUpdated?.Invoke();
+        }
         return vm;
     }
 
     private static void Settle(MessageViewModel bubble, ActionResult r)
     {
         bubble.Pending = false;
+        bubble.SendStatus = "";
         if (!r.Ok) bubble.Failure = r.Online ? $"Send unconfirmed. {r.Error}" : "Send unconfirmed. The Mac is unreachable.";
     }
 

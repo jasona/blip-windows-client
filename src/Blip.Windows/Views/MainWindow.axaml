@@ -259,6 +259,9 @@
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="Cursor" Value="Hand" />
     </Style>
+    <Style Selector="Button.filechip.pending">
+      <Setter Property="Opacity" Value="0.65" />
+    </Style>
 
     <!-- composer -->
     <Style Selector="Button.send">
@@ -585,22 +588,37 @@
                                               IsVisible="{Binding Image, Converter={x:Static ObjectConverters.IsNull}}">
                                         <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
                                           <PathIcon Data="{StaticResource IconDocument}" Width="22" Height="22" Foreground="{DynamicResource TextTertiary}" />
+                                          <ProgressBar IsIndeterminate="True" Width="76" MinWidth="0" Height="3" MinHeight="3"
+                                                       Foreground="{DynamicResource BlipBlue}" Background="Transparent"
+                                                       IsVisible="{Binding IsLoadingPreview}" />
                                           <TextBlock Text="{Binding Status}" Classes="tertiary" FontSize="12" HorizontalAlignment="Center" />
                                         </StackPanel>
                                       </Border>
                                       <Border CornerRadius="16" ClipToBounds="True"
                                               IsVisible="{Binding Image, Converter={x:Static ObjectConverters.IsNotNull}}">
-                                        <Image Source="{Binding Image}" MaxWidth="300" MaxHeight="340" Stretch="Uniform" />
+                                        <Panel>
+                                          <Image Source="{Binding Image}" MaxWidth="300" MaxHeight="340" Stretch="Uniform" />
+                                          <Border Background="#66000000" IsVisible="{Binding IsPending}">
+                                            <Border Background="#CC1C1C1E" CornerRadius="12" Padding="12,8"
+                                                    HorizontalAlignment="Center" VerticalAlignment="Center">
+                                              <ProgressBar IsIndeterminate="True" Width="88" MinWidth="0" Height="4" MinHeight="4"
+                                                           Foreground="White" Background="#40FFFFFF" />
+                                            </Border>
+                                          </Border>
+                                        </Panel>
                                       </Border>
                                     </Panel>
                                   </Button>
-                                  <Button Classes="filechip" Command="{Binding OpenCommand}" IsVisible="{Binding IsChip}">
+                                  <Button Classes="filechip" Classes.pending="{Binding IsPending}" Command="{Binding OpenCommand}" IsVisible="{Binding IsChip}">
                                     <StackPanel Orientation="Horizontal" Spacing="10">
                                       <TextBlock Text="{Binding Glyph}" FontSize="20" VerticalAlignment="Center" />
-                                      <StackPanel VerticalAlignment="Center">
+                                      <StackPanel VerticalAlignment="Center" Spacing="2">
                                         <TextBlock Text="{Binding Name}" MaxWidth="240" TextTrimming="CharacterEllipsis" FontSize="13"
                                                    Foreground="{DynamicResource BubbleTheirsText}" />
                                         <TextBlock Text="{Binding Detail}" Classes="secondary" FontSize="11" />
+                                        <ProgressBar IsIndeterminate="True" Width="120" MinWidth="0" Height="3" MinHeight="3" Margin="0,2,0,0"
+                                                     Foreground="{DynamicResource BlipBlue}" Background="Transparent"
+                                                     IsVisible="{Binding IsPending}" />
                                       </StackPanel>
                                     </StackPanel>
                                   </Button>
@@ -642,6 +660,7 @@
                           <TextBlock Classes="caption" Text="{Binding Extra}" IsVisible="{Binding HasExtra}" />
                           <TextBlock Classes="caption" Text="{Binding ReactionStatus}"
                                      IsVisible="{Binding ReactionStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                          <TextBlock Classes="caption" Text="{Binding SendStatus}" IsVisible="{Binding HasSendStatus}" />
                           <TextBlock Classes="caption" Text="{Binding Receipt}" IsVisible="{Binding HasReceipt}" FontWeight="Medium" />
                           <StackPanel Orientation="Horizontal" Spacing="5" Margin="6,3,6,0" IsVisible="{Binding HasFailure}">
                             <PathIcon Data="{StaticResource IconError}" Width="13" Height="13" Foreground="#FF453A" />
@@ -655,7 +674,7 @@
               </ItemsControl>
               </StackPanel>
             </ScrollViewer>
-            <ProgressBar IsIndeterminate="True" VerticalAlignment="Top" Height="2" MinHeight="2" IsVisible="{Binding IsLoadingThread}"
+            <ProgressBar IsIndeterminate="True" VerticalAlignment="Top" Height="2" MinHeight="2" IsVisible="{Binding ShowThreadProgress}"
                          Foreground="{DynamicResource BlipBlue}" Background="Transparent" />
           </Panel>
         </DockPanel>
