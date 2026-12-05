@@ -18,6 +18,7 @@ public sealed partial class MessageViewModel : ObservableObject
     [ObservableProperty] private string _failure = "";
     [ObservableProperty] private string _receipt = "";
     [ObservableProperty] private string _reactionStatus = "";
+    [ObservableProperty] private string _sendStatus = "";
     [ObservableProperty] private bool _showSender;
     [ObservableProperty] private string _dayHeader = "";
     /// <summary>First and last bubble of a run from one sender: spacing, sender name, tail and avatar.</summary>
@@ -26,16 +27,20 @@ public sealed partial class MessageViewModel : ObservableObject
 
     public IReadOnlyList<AttachmentViewModel> Attachments { get; }
     public bool HasAttachments => Attachments.Count > 0;
+    public bool HasSendStatus => SendStatus.Length > 0;
+    internal long PendingAfterId { get; init; }
+    internal string? PendingAttachmentName { get; init; }
 
     /// <summary>The window's view model: the bubble's context menu runs its commands.</summary>
     public MainViewModel? Owner { get; init; }
 
-    public MessageViewModel(Message m, BlipSession session, bool isGroup, string? pendingKey = null)
+    public MessageViewModel(Message m, BlipSession session, bool isGroup, string? pendingKey = null,
+        IReadOnlyList<AttachmentViewModel>? attachments = null)
     {
         Model = m;
         Key = pendingKey ?? (m.Guid is { Length: > 0 } g ? g : m.Id.ToString());
         IsGroup = isGroup;
-        Attachments = (m.Attachments ?? [])
+        Attachments = attachments ?? (m.Attachments ?? [])
             .Where(a => a.Id is not null)
             .Select(a => new AttachmentViewModel(a, session))
             .ToList();
@@ -132,8 +137,14 @@ public sealed partial class MessageViewModel : ObservableObject
     public bool HasFailure => Failure.Length > 0;
     public bool HasReceipt => Receipt.Length > 0;
 
+    partial void OnPendingChanged(bool value)
+    {
+        foreach (var a in Attachments) a.IsPending = value;
+    }
+
     partial void OnFailureChanged(string value) => OnPropertyChanged(nameof(HasFailure));
     partial void OnReceiptChanged(string value) => OnPropertyChanged(nameof(HasReceipt));
+    partial void OnSendStatusChanged(string value) => OnPropertyChanged(nameof(HasSendStatus));
 
     /// <summary>Same content as a fresh load? Then keep this instance (and its loaded images).</summary>
     public bool SameAs(Message m) =>

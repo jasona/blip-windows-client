@@ -20,38 +20,102 @@ public sealed partial class AttachmentViewModel : ObservableObject
     private readonly AttachmentMeta _meta;
     private readonly BlipClient _client;
     private readonly AttachmentCache _cache;
+    private readonly bool _localImage;
 
     [ObservableProperty] private Bitmap? _image;
     [ObservableProperty] private string _status = "";
     /// <summary>The viewer's copy; until it arrives the viewer shows the inline preview.</summary>
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(Shown))] private Bitmap? _fullImage;
     [ObservableProperty] private bool _loadingFull;
+    [ObservableProperty] private bool _isPending;
 
     public Bitmap? Shown => FullImage ?? Image;
-    partial void OnImageChanged(Bitmap? value) => OnPropertyChanged(nameof(Shown));
+    public bool IsLoadingPreview => IsImage && Image is null && !PreviewFailed;
+    partial void OnImageChanged(Bitmap? value)
+    {
+        OnPropertyChanged(nameof(Shown));
+        OnPropertyChanged(nameof(IsLoadingPreview));
+    }
 
     public AttachmentViewModel(AttachmentMeta meta, BlipSession session)
+        : this(meta, session, localImage: false, pending: false) { }
+
+    private AttachmentViewModel(AttachmentMeta meta, BlipSession session, bool localImage, bool pending)
     {
         _meta = meta; _client = session.Client; _cache = session.Cache;
         _previews = session.Previews;
         _viewerPhotos = session.ViewerPhotos;
-        if (IsImage) _image = _previews.Cached(meta.Id!);
+        _localImage = localImage;
+        _isPending = pending;
+        if (meta.Id is not null && ImagePreviews.Supports(meta)) _image = _previews.Cached(meta.Id);
+    }
+
+    internal static AttachmentViewModel ForLocalFile(string path, BlipSession session)
+    {
+        var name = Path.GetFileName(path);
+        var ext = Path.GetExtension(name).ToLowerInvariant();
+        long? bytes = null;
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Exists) bytes = info.Length;
+        }
+        catch { /* leave size blank if unavailable */ }
+
+        var mime = ext switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".bmp" => "image/bmp",
+            ".tif" or ".tiff" => "image/tiff",
+            ".heic" or ".heif" => "image/heic",
+            ".mp3" or ".m4a" or ".wav" or ".aac" or ".ogg" or ".caf" => "audio/mp4",
+            _ => null,
+        };
+        var localImage = ext is ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".bmp" or ".tif" or ".tiff";
+        var meta = new AttachmentMeta { Id = null, Name = name, Mime = mime, Bytes = bytes };
+        var vm = new AttachmentViewModel(meta, session, localImage, pending: true);
+        if (localImage) _ = vm.LoadLocalPreviewAsync(path);
+        return vm;
+    }
+
+    internal void SeedImage(Bitmap image)
+    {
+        if (IsImage && Image is null) Image = image;
+    }
+
+    private async Task LoadLocalPreviewAsync(string path)
+    {
+        Bitmap? image = null;
+        try
+        {
+            image = await Task.Run(() => ImageDecode.ToWidth(File.ReadAllBytes(path), 640));
+        }
+        catch { /* fall through to preview unavailable */ }
+        await Services.Ui.InvokeAsync(() =>
+        {
+            if (image is null) Unavailable();
+            else Image = image;
+        });
     }
 
     public string Name => _meta.Name;
     internal AttachmentMeta Metadata => _meta;
     public string Detail => Formatting.Size(_meta.Bytes);
-    public bool IsImage => ImagePreviews.Supports(_meta);
+    public bool IsImage => _localImage || ImagePreviews.Supports(_meta);
     public bool IsChip => !IsImage;
     public string Glyph => _meta.IsAudio ? "🎵" : _meta.IsImage ? "🖼️" : "📄";
 
     public void RequestPreview()
     {
-        if (IsImage && Image is null) _preview ??= LoadPreviewAsync();
+        if (_meta.Id is not null && IsImage && Image is null) _preview ??= LoadPreviewAsync();
     }
 
     internal void SetPhotoVisible(bool visible)
     {
+        if (_meta.Id is null) return;
         if (!visible)
         {
             _visiblePhoto?.Cancel();
@@ -82,13 +146,14 @@ public sealed partial class AttachmentViewModel : ObservableObject
     private void Unavailable()
     {
         PreviewFailed = true;
+        OnPropertyChanged(nameof(IsLoadingPreview));
         Status = "preview unavailable";
     }
 
     /// <summary>A large copy for the in-app viewer. Once per attachment; failures leave the preview showing.</summary>
     public async Task LoadFullAsync()
     {
-        if (!IsImage || FullImage is not null) return;
+        if (_meta.Id is null || !IsImage || FullImage is not null) return;
         LoadingFull = true;
         try
         {
