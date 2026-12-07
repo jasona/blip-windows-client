@@ -27,9 +27,13 @@ public partial class MainWindow : Window
     /// <summary>Pinned avatar diameter: the tiles grow with the sidebar until a new column fits.</summary>
     public static readonly StyledProperty<double> PinnedAvatarSizeProperty =
         AvaloniaProperty.Register<MainWindow, double>(nameof(PinnedAvatarSize), 56);
+    public static readonly StyledProperty<double> ZoomProperty =
+        AvaloniaProperty.Register<MainWindow, double>(nameof(Zoom), UiState.DefaultZoom,
+            coerce: (_, value) => UiState.ClampZoom(value));
 
     public int PinnedColumns { get => GetValue(PinnedColumnsProperty); set => SetValue(PinnedColumnsProperty, value); }
     public double PinnedAvatarSize { get => GetValue(PinnedAvatarSizeProperty); set => SetValue(PinnedAvatarSizeProperty, value); }
+    public double Zoom { get => GetValue(ZoomProperty); set => SetValue(ZoomProperty, value); }
 
     /// <summary>Narrowest tile before the grid drops a column.</summary>
     private const double MinTile = 84;
@@ -39,6 +43,9 @@ public partial class MainWindow : Window
     /// <summary>Ctrl+N: the new-message field. Ctrl+F: search.</summary>
     public IRelayCommand NewMessageCommand { get; }
     public IRelayCommand FocusSearchCommand { get; }
+    public IRelayCommand ZoomInCommand { get; }
+    public IRelayCommand ZoomOutCommand { get; }
+    public IRelayCommand ResetZoomCommand { get; }
 
     // For the XAML previewer only.
     public MainWindow() : this(null!) { }
@@ -50,6 +57,9 @@ public partial class MainWindow : Window
         _ui = ui;
         NewMessageCommand = new RelayCommand(() => ShowNewMessage(true));
         FocusSearchCommand = new RelayCommand(() => { SearchBox.Focus(); SearchBox.SelectAll(); });
+        ZoomInCommand = new RelayCommand(() => SetZoom(Zoom + UiState.ZoomStep));
+        ZoomOutCommand = new RelayCommand(() => SetZoom(Zoom - UiState.ZoomStep));
+        ResetZoomCommand = new RelayCommand(() => SetZoom(UiState.DefaultZoom));
         InitializeComponent();
         _vm = vm;
         // Mica where Windows offers it; a solid backdrop everywhere else.
@@ -60,16 +70,17 @@ public partial class MainWindow : Window
             if (e.Property == ActualTransparencyLevelProperty) Backdrop();
             // The system caption buttons sit over the thread header's right end.
             if (e.Property == IsExtendedIntoWindowDecorationsProperty || e.Property == WindowStateProperty)
-            {
-                ThreadHeader.Padding = new Thickness(20, 0, IsExtendedIntoWindowDecorations ? 150 : 20, 0);
-                ViewerBar.Margin = new Thickness(20, 0, IsExtendedIntoWindowDecorations ? 150 : 20, 0);
-            }
+                UpdateDecorationPadding();
+            if (e.Property == ZoomProperty)
+                ApplyZoom();
         };
         Backdrop();
         var side = Columns.ColumnDefinitions[0];
         side.MinWidth = UiState.MinSidebar;
         side.MaxWidth = UiState.MaxSidebar;
         SidebarWidth = _ui.SidebarWidth;
+        Zoom = _ui.Zoom;
+        ApplyZoom();
         Sidebar.SizeChanged += (_, _) => LayoutPins();
         Closing += (_, _) => SaveLayout();
         DataContext = vm;
@@ -158,9 +169,31 @@ public partial class MainWindow : Window
 
     private void OnSidebarResized(object? sender, Avalonia.Input.VectorEventArgs e) => SaveLayout();
 
+    private void SetZoom(double value)
+    {
+        var next = UiState.ClampZoom(value);
+        if (Math.Abs(next - Zoom) < 0.001) return;
+        Zoom = next;
+        SaveLayout();
+    }
+
+    private void ApplyZoom()
+    {
+        ZoomRoot.LayoutTransform = new Avalonia.Media.ScaleTransform(Zoom, Zoom);
+        ResetZoomItem.Header = $"Reset Zoom ({Math.Round(Zoom * 100):0}%)";
+        UpdateDecorationPadding();
+    }
+
+    private void UpdateDecorationPadding()
+    {
+        ThreadHeader.Padding = new Thickness(20, 0, IsExtendedIntoWindowDecorations ? Math.Ceiling(150 / Zoom) : 20, 0);
+        ViewerBar.Margin = new Thickness(20, 0, IsExtendedIntoWindowDecorations ? 150 : 20, 0);
+    }
+
     private void SaveLayout()
     {
         _ui.SidebarWidth = SidebarWidth;
+        _ui.Zoom = Zoom;
         _ui.Save();
     }
 
@@ -280,6 +313,10 @@ public partial class MainWindow : Window
     }
 
     private async void OnSettings(object? sender, RoutedEventArgs e) => await RequestSettings();
+
+    private void OnZoomIn(object? sender, RoutedEventArgs e) => ZoomInCommand.Execute(null);
+    private void OnZoomOut(object? sender, RoutedEventArgs e) => ZoomOutCommand.Execute(null);
+    private void OnResetZoom(object? sender, RoutedEventArgs e) => ResetZoomCommand.Execute(null);
 
     private void OnNewMessage(object? sender, RoutedEventArgs e) => ShowNewMessage(!NewMessagePanel.IsVisible);
 

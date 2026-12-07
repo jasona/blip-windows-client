@@ -13,6 +13,13 @@
   <Window.KeyBindings>
     <KeyBinding Gesture="Ctrl+N" Command="{Binding $parent[Window].NewMessageCommand}" />
     <KeyBinding Gesture="Ctrl+F" Command="{Binding $parent[Window].FocusSearchCommand}" />
+    <KeyBinding Gesture="Ctrl+OemPlus" Command="{Binding $parent[Window].ZoomInCommand}" />
+    <KeyBinding Gesture="Ctrl+Shift+OemPlus" Command="{Binding $parent[Window].ZoomInCommand}" />
+    <KeyBinding Gesture="Ctrl+Add" Command="{Binding $parent[Window].ZoomInCommand}" />
+    <KeyBinding Gesture="Ctrl+OemMinus" Command="{Binding $parent[Window].ZoomOutCommand}" />
+    <KeyBinding Gesture="Ctrl+Subtract" Command="{Binding $parent[Window].ZoomOutCommand}" />
+    <KeyBinding Gesture="Ctrl+D0" Command="{Binding $parent[Window].ResetZoomCommand}" />
+    <KeyBinding Gesture="Ctrl+NumPad0" Command="{Binding $parent[Window].ResetZoomCommand}" />
   </Window.KeyBindings>
 
   <Window.Styles>
@@ -323,7 +330,11 @@
   </Window.Resources>
 
   <Panel x:Name="Root">
-    <Grid x:Name="Columns" ColumnDefinitions="320,Auto,*" Margin="{Binding $parent[Window].OffScreenMargin}">
+    <LayoutTransformControl x:Name="ZoomRoot" Margin="{Binding $parent[Window].OffScreenMargin}">
+      <LayoutTransformControl.LayoutTransform>
+        <ScaleTransform ScaleX="1" ScaleY="1" />
+      </LayoutTransformControl.LayoutTransform>
+      <Grid x:Name="Columns" ColumnDefinitions="320,Auto,*">
 
       <!-- ============ sidebar ============ -->
       <DockPanel Grid.Column="0" x:Name="Sidebar">
@@ -351,6 +362,10 @@
                   <MenuItem Header="Refresh" Command="{Binding RefreshCommand}">
                     <MenuItem.Icon><PathIcon Data="{StaticResource IconRefresh}" Width="14" Height="14" /></MenuItem.Icon>
                   </MenuItem>
+                  <Separator />
+                  <MenuItem Header="Zoom In" InputGesture="Ctrl+OemPlus" Click="OnZoomIn" />
+                  <MenuItem Header="Zoom Out" InputGesture="Ctrl+OemMinus" Click="OnZoomOut" />
+                  <MenuItem x:Name="ResetZoomItem" Header="Reset Zoom (100%)" InputGesture="Ctrl+D0" Click="OnResetZoom" />
                   <Separator />
                   <MenuItem Header="Settings…" Click="OnSettings">
                     <MenuItem.Icon><PathIcon Data="{StaticResource IconSettings}" Width="14" Height="14" /></MenuItem.Icon>
@@ -680,6 +695,7 @@
         </DockPanel>
       </Border>
     </Grid>
+    </LayoutTransformControl>
     <!-- ============ photo viewer: over everything, closes on Esc, a click outside the photo, or × ============ -->
     <Panel x:Name="Viewer" IsVisible="{Binding IsViewing}" Background="#EB0E0E10" Focusable="True"
            PointerPressed="OnViewerPressed">
