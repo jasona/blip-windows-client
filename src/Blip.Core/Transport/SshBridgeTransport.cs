@@ -148,16 +148,17 @@ public sealed class SshBridgeTransport : IBridgeTransport
 
     // ------------------------------------------------------------ one-shot
 
-    public async Task<BridgeResult> RunAsync(BridgeTool tool, IReadOnlyList<string> args,
-        ReadOnlyMemory<byte> stdin = default, TimeSpan? timeout = null, CancellationToken ct = default)
-    {
-        using var sink = new MemoryStream();
-        return await ExecuteAsync(tool, args, stdin, sink, long.MaxValue, timeout ?? DefaultRunTimeout, ct).ConfigureAwait(false);
-    }
+    public Task<BridgeResult> RunAsync(BridgeTool tool, IReadOnlyList<string> args,
+        ReadOnlyMemory<byte> stdin = default, TimeSpan? timeout = null, CancellationToken ct = default) =>
+        Task.Run(async () =>
+        {
+            using var sink = new MemoryStream();
+            return await ExecuteAsync(tool, args, stdin, sink, long.MaxValue, timeout ?? DefaultRunTimeout, ct).ConfigureAwait(false);
+        }, ct);
 
     public Task<BridgeResult> StreamAsync(BridgeTool tool, IReadOnlyList<string> args, Stream destination,
         long maxBytes, CancellationToken ct = default) =>
-        ExecuteAsync(tool, args, default, destination, maxBytes, TimeSpan.FromMinutes(5), ct);
+        Task.Run(() => ExecuteAsync(tool, args, default, destination, maxBytes, TimeSpan.FromMinutes(5), ct), ct);
 
     private async Task<BridgeResult> ExecuteAsync(BridgeTool tool, IReadOnlyList<string> args, ReadOnlyMemory<byte> stdin,
         Stream destination, long maxBytes, TimeSpan timeout, CancellationToken ct)
@@ -279,7 +280,10 @@ public sealed class SshBridgeTransport : IBridgeTransport
 
     // ------------------------------------------------------------ serve pool
 
-    public async Task<BridgeResult> QueryAsync(IReadOnlyList<string> imsgArgs, string? stdin = null, CancellationToken ct = default)
+    public Task<BridgeResult> QueryAsync(IReadOnlyList<string> imsgArgs, string? stdin = null, CancellationToken ct = default) =>
+        Task.Run(() => QueryCoreAsync(imsgArgs, stdin, ct), ct);
+
+    private async Task<BridgeResult> QueryCoreAsync(IReadOnlyList<string> imsgArgs, string? stdin, CancellationToken ct)
     {
         ServeChannel? ch = null;
         try

@@ -30,6 +30,7 @@ public sealed partial class MessageViewModel : ObservableObject
     public bool HasSendStatus => SendStatus.Length > 0;
     internal long PendingAfterId { get; init; }
     internal string? PendingAttachmentName { get; init; }
+    internal bool SendStarted { get; set; }
 
     /// <summary>The window's view model: the bubble's context menu runs its commands.</summary>
     public MainViewModel? Owner { get; init; }
