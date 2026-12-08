@@ -52,8 +52,20 @@ public sealed partial class MainViewModel : ObservableObject
     private int _reloadQueued;
     private IReadOnlyList<Message> _threadModels = [];
     private readonly Dictionary<string, string> _pendingReactions = new(StringComparer.Ordinal);
+    private sealed record QueuedSend(
+        string ChatId,
+        MessageViewModel Bubble,
+        string ActiveStatus,
+        bool IsAttachment,
+        Func<Task<ActionResult>> Execute,
+        Action<ActionResult>? OnResult,
+        TaskCompletionSource Done);
     private readonly List<(string ChatId, MessageViewModel Bubble)> _pendingSends = [];
+    private readonly Queue<QueuedSend> _sendQueue = new();
+    private Task _sendDrain = Task.CompletedTask;
+    private int _activeSends;
     private int _sendingAttachments;
+    private readonly HashSet<long> _claimedSendIds = [];
 
     // Last data the Mac returned, kept so a conversation opens instantly and so it can be snapshotted.
     private readonly object _dataLock = new();
@@ -106,8 +118,9 @@ public sealed partial class MainViewModel : ObservableObject
     public bool TapbacksEnabled => !IsReadOnlyFolder && _session.Config.Tapbacks;
     public bool RepliesEnabled => !IsReadOnlyFolder && _session.Config.Replies;
     public int UnreadTotal => Conversations.Count(c => c.IsUnread);
+    public bool IsSending => _activeSends > 0;
     public bool IsSendingAttachments => _sendingAttachments > 0;
-    public bool ShowThreadProgress => IsLoadingThread || IsSendingAttachments;
+    public bool ShowThreadProgress => IsLoadingThread || IsSending;
     public bool HasBanner => Banner.Length > 0;
     public bool HasReplyTarget => ReplyTarget is not null;
     public bool CanCompose => !IsReadOnlyFolder && Selected?.Model.CanSend == true;
@@ -768,6 +781,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (matchIndex >= 0)
             {
                 matchedIndices.Add(matchIndex);
+                if (next[matchIndex].Model.Id > 0) _claimedSendIds.Add(next[matchIndex].Model.Id);
                 _pendingSends.RemoveAll(entry => entry.ChatId == conv.Id && ReferenceEquals(entry.Bubble, p));
                 if (p.Attachments.FirstOrDefault()?.Image is { } localPreview
                     && next[matchIndex].Attachments.FirstOrDefault(a => a.IsImage) is { Image: null } landedPhoto)
@@ -778,6 +792,7 @@ public sealed partial class MainViewModel : ObservableObject
             else
                 next.Add(p);
         }
+        if (_pendingSends.Count == 0) _claimedSendIds.Clear();
         Decorate(next);
         Sync(Messages, next);
         SendService = conv.Model.IsGroup ? "iMessage" : SendServiceSelector.For(msgs.Count > ThreadLimit ? msgs.TakeLast(ThreadLimit).ToList() : msgs, _session.Config.PreferIMessage).Wire();
@@ -785,14 +800,21 @@ public sealed partial class MainViewModel : ObservableObject
         if (Selected == conv) RefreshViewerPreload();
     }
 
-    private static int FindLandedIndex(MessageViewModel p, List<MessageViewModel> rows, int landedCount, HashSet<int> used)
+    private int FindLandedIndex(MessageViewModel p, List<MessageViewModel> rows, int landedCount, HashSet<int> used)
     {
+        if (p.Pending && !p.SendStarted) return -1;
         for (var i = 0; i < landedCount; i++)
-            if (!used.Contains(i) && MatchesPending(p, rows[i].Model, allowFallback: false)) return i;
+        {
+            if (used.Contains(i) || (rows[i].Model.Id > 0 && _claimedSendIds.Contains(rows[i].Model.Id))) continue;
+            if (MatchesPending(p, rows[i].Model, allowFallback: false)) return i;
+        }
         if (p.PendingAttachmentName is not null && !p.Pending && !p.HasFailure)
         {
             for (var i = 0; i < landedCount; i++)
-                if (!used.Contains(i) && MatchesPending(p, rows[i].Model, allowFallback: true)) return i;
+            {
+                if (used.Contains(i) || (rows[i].Model.Id > 0 && _claimedSendIds.Contains(rows[i].Model.Id))) continue;
+                if (MatchesPending(p, rows[i].Model, allowFallback: true)) return i;
+            }
         }
         return -1;
     }
@@ -1027,69 +1049,112 @@ public sealed partial class MainViewModel : ObservableObject
         Selected = existing;
     }
 
-    [RelayCommand]
-    private async Task SendAsync()
+    [RelayCommand(AllowConcurrentExecutions = true)]
+    private Task SendAsync()
     {
-        if (Selected is not { } conv || !CanCompose) return;
+        if (Selected is not { } conv || !CanCompose) return Task.CompletedTask;
         var text = ComposerText.Trim();
         var files = PendingFiles.ToList();
-        if (text.Length == 0 && files.Count == 0) return;
-        var service = conv.Model.IsGroup ? Core.Logic.SendService.IMessage : SendServiceSelector.Normalize(SendService);
+        if (text.Length == 0 && files.Count == 0) return Task.CompletedTask;
+        var model = conv.Model;
+        var service = model.IsGroup ? Core.Logic.SendService.IMessage : SendServiceSelector.Normalize(SendService);
         var reply = ReplyTarget;
         if (reply is not null && files.Count > 0)
         {
             Banner = "Threaded replies support text. Remove the attachments or cancel the reply to send them separately.";
-            return;
+            return Task.CompletedTask;
         }
         ComposerText = "";
         PendingFiles.Clear();
         ReplyTarget = null;
         var afterId = _threadModels.Count > 0 ? _threadModels.Max(m => m.Id) : 0;
+        var busy = _activeSends > 0;
+        var queuedTasks = new List<Task>(Math.Max(1, files.Count));
 
         if (files.Count > 0)
         {
             // Show every attachment immediately with a local preview/chip, then upload sequentially.
-            var batch = new List<(string Path, string Caption, MessageViewModel Bubble)>(files.Count);
             for (var i = 0; i < files.Count; i++)
             {
+                var path = files[i];
                 var caption = i == files.Count - 1 ? text : "";
-                var attachment = AttachmentViewModel.ForLocalFile(files[i], _session);
-                var status = i == 0 ? SendingLabel(attachment) : "Waiting to send…";
-                batch.Add((files[i], caption, AddPending(conv, caption, service, afterId, attachment, status)));
+                var attachment = AttachmentViewModel.ForLocalFile(path, _session);
+                var activeStatus = SendingLabel(attachment);
+                var status = !busy && i == 0 ? activeStatus : "Waiting to send…";
+                var bubble = AddPending(conv, caption, service, afterId, attachment, status);
+                var item = new QueuedSend(conv.Id, bubble, activeStatus, IsAttachment: true,
+                    () => _session.Client.SendFileAsync(model, path, caption, service),
+                    null,
+                    new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+                _sendQueue.Enqueue(item);
+                queuedTasks.Add(item.Done.Task);
             }
-            UpdateSendingAttachments(batch.Count);
-            foreach (var (path, caption, bubble) in batch)
-            {
-                bubble.SendStatus = SendingLabel(bubble.Attachments[0]);
-                try
-                {
-                    var r = await _session.Client.SendFileAsync(conv.Model, path, caption, service);
-                    Settle(bubble, r);
-                }
-                finally
-                {
-                    UpdateSendingAttachments(-1);
-                }
-            }
+            UpdateActiveSends(queuedTasks.Count, attachment: true);
         }
         else
         {
-            var bubble = AddPending(conv, text, service, afterId);
-            var r = reply is not null && RepliesEnabled
-                ? await _session.Client.ReplyAsync(reply.Model, text)
-                : await _session.Client.SendTextAsync(conv.Model, text, service);
-            if (reply is not null && RepliesEnabled && r.Ok) ClearMacLocked();
-            Settle(bubble, r);
+            var useReply = reply is not null && RepliesEnabled;
+            const string activeStatus = "Sending…";
+            var status = !busy ? activeStatus : "Waiting to send…";
+            var bubble = AddPending(conv, text, service, afterId, sendStatus: status);
+            var item = new QueuedSend(conv.Id, bubble, activeStatus, IsAttachment: false,
+                () => useReply
+                    ? _session.Client.ReplyAsync(reply!.Model, text)
+                    : _session.Client.SendTextAsync(model, text, service),
+                useReply ? r => { if (r.Ok) ClearMacLocked(); } : null,
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            _sendQueue.Enqueue(item);
+            queuedTasks.Add(item.Done.Task);
+            UpdateActiveSends(1, attachment: false);
         }
-        _ = ReloadAsync();
+
+        if (_sendDrain.IsCompleted) _sendDrain = DrainSendQueueAsync();
+        return Task.WhenAll(queuedTasks);
+    }
+
+    private async Task DrainSendQueueAsync()
+    {
+        while (_sendQueue.TryDequeue(out var item))
+        {
+            item.Bubble.SendStarted = true;
+            item.Bubble.SendStatus = item.ActiveStatus;
+            try
+            {
+                if (_stopped)
+                {
+                    item.Bubble.Pending = false;
+                    item.Bubble.SendStatus = "";
+                    continue;
+                }
+                var result = await item.Execute();
+                if (!_stopped) item.OnResult?.Invoke(result);
+                Settle(item.Bubble, result);
+            }
+            catch (Exception e)
+            {
+                Settle(item.Bubble, ActionResult.Fail(e.Message));
+            }
+            finally
+            {
+                UpdateActiveSends(-1, item.IsAttachment);
+                item.Done.TrySetResult();
+            }
+            if (!_stopped && _sendQueue.Count == 0)
+                _ = ReloadAsync();
+        }
     }
 
     private static string SendingLabel(AttachmentViewModel a) => a.IsImage ? "Sending photo…" : "Sending file…";
 
-    private void UpdateSendingAttachments(int delta)
+    private void UpdateActiveSends(int delta, bool attachment)
     {
-        _sendingAttachments = Math.Max(0, _sendingAttachments + delta);
-        OnPropertyChanged(nameof(IsSendingAttachments));
+        _activeSends = Math.Max(0, _activeSends + delta);
+        OnPropertyChanged(nameof(IsSending));
+        if (attachment)
+        {
+            _sendingAttachments = Math.Max(0, _sendingAttachments + delta);
+            OnPropertyChanged(nameof(IsSendingAttachments));
+        }
         OnPropertyChanged(nameof(ShowThreadProgress));
     }
 
